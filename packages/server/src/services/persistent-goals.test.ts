@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../config', () => ({ config: { db: { path: ':memory:' } } }))
 import { getDB, initDatabase } from './database'
-import { appendGoalEvent, cancelStoppedGoal, claimGoalRun, createPersistentGoal, getOpenPersistentGoal, reconcileDeadGoalRuns, requestGoalPause, settleGoalRun } from './persistent-goals'
+import { appendGoalEvent, cancelStoppedGoal, claimGoalRun, createPersistentGoal, getLatestClosedPersistentGoal, getOpenPersistentGoal, reconcileDeadGoalRuns, recordGoalProgress, requestGoalPause, settleGoalRun } from './persistent-goals'
 import { persistentGoalsRouter } from '../routes/persistent-goals'
 import { GoalCoordinator, type GoalRunResult } from './goal-coordinator'
 import { createGoalRuntime } from './goal-runtime'
@@ -23,8 +23,10 @@ describe('persistent goals storage', () => {
   it('tolerates only a missing goal table, without masking other database errors', () => {
     const oldDb = new Database(':memory:')
     expect(getOpenPersistentGoal(oldDb, 'a')).toBeUndefined()
+    expect(getLatestClosedPersistentGoal(oldDb, 'a')).toBeUndefined()
     oldDb.exec('CREATE TABLE persistent_goals (id TEXT)')
     expect(() => getOpenPersistentGoal(oldDb, 'a')).toThrow(/no such column/)
+    expect(() => getLatestClosedPersistentGoal(oldDb, 'a')).toThrow(/no such column/)
     oldDb.close()
     expect(() => getOpenPersistentGoal(oldDb, 'a')).toThrow()
   })
@@ -47,6 +49,16 @@ describe('persistent goals storage', () => {
     await coordinator.start('a', goal.id, goal.version)!.completion
     expect(count).toBe(3)
     expect(getOpenPersistentGoal(db, 'a')).toMatchObject({ status: 'paused', last_result: 'round 3' })
+  })
+  it('honors the selected run limit while rejecting invalid limits before claiming the goal', async () => {
+    const db = getDB(), goal = createPersistentGoal(db, 'a', 'goal')
+    let count = 0
+    const coordinator = new GoalCoordinator(db, async () => ({ outcome: 'paused', summary: `round ${++count}`, progressFingerprint: count.toString(16).repeat(64) }))
+    for (const maxGoalTurns of [0, 11, 1.5, NaN]) expect(coordinator.start('a', goal.id, goal.version, { maxGoalTurns })).toBeUndefined()
+    expect(getOpenPersistentGoal(db, 'a')?.status).toBe('paused')
+    await coordinator.start('a', goal.id, goal.version, { maxGoalTurns: 5 })!.completion
+    expect(count).toBe(5)
+    expect(getOpenPersistentGoal(db, 'a')?.last_result).toBe('round 5')
   })
   it('passes the session history and full goal into the normal Agent handler', async () => {
     const db = getDB(), goal = createPersistentGoal(db, 'a', '完成项目', '测试通过')
@@ -225,10 +237,14 @@ describe('persistent goals storage', () => {
     const db = getDB(), a = createPersistentGoal(db, 'a', 'one'), b = createPersistentGoal(db, 'b', 'two')
     const deadRun = claimGoalRun(db, 'a', a.id, a.version, 1000)!
     const liveRun = claimGoalRun(db, 'b', b.id, b.version, 1000)!
+    expect(recordGoalProgress(db, a.id, deadRun, '已检查并记录项目结构')).toBe(true)
     db.prepare('UPDATE persistent_goal_runs SET owner_pid = ? WHERE id = ?').run(12345, deadRun)
     db.prepare('UPDATE persistent_goal_runs SET owner_pid = ? WHERE id = ?').run(23456, liveRun)
     expect(reconcileDeadGoalRuns(db, pid => pid === 23456, 5000)).toBe(1)
     expect(getOpenPersistentGoal(db, 'a')).toMatchObject({ status: 'interrupted', elapsed_ms: 0, current_run_id: null })
+    expect(getOpenPersistentGoal(db, 'a')?.last_result).toContain('此前保存的结果（可能来自之前的运行，请重新核实）')
+    expect(getOpenPersistentGoal(db, 'a')?.last_result).toContain('已检查并记录项目结构')
+    expect(db.prepare('SELECT status, result FROM persistent_goal_runs WHERE id = ?').get(deadRun)).toEqual({ status: 'interrupted', result: '执行进程已结束，请检查进度后再恢复。' })
     expect(getOpenPersistentGoal(db, 'b')).toMatchObject({ status: 'active', current_run_id: liveRun })
     expect(settleGoalRun(db, a.id, deadRun, 'paused', 'late', 6000)).toBe(false)
   })

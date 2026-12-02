@@ -557,10 +557,8 @@
     />
 
     <!--
-      On by default since the reply-structure work (2026-11-24). The agent may also
-      propose a goal on its own for a large, explicit project (propose_goal), which
-      lands here in the paused state for the user to confirm — see tools/propose-goal.ts.
-      Set VITE_GOALS=0 to hide the bar entirely.
+      Experimental desktop feature; opt in with VITE_GOALS=1 until end-to-end
+      acceptance is complete. AI proposals are allowed only when this bar is available.
     -->
     <GoalBar v-if="goalsEnabled && chatStore.currentSessionId && !isMobile" ref="goalBarRef" :session-id="chatStore.currentSessionId" />
 
@@ -855,6 +853,8 @@ import { usePlanStore } from '@/stores/plan'
 import ProfileAvatar from '@/components/ui/ProfileAvatar.vue'
 import { getModelShortName } from '@/data/models'
 import type { ChatMessage, Attachment, ToolCallEvent, ChatFlowNode } from '@/types'
+import { applyResponseTextItem, completeResponseTextItem } from '@/utils/response-items'
+import { readCompareStream, snapshotCompareColumns, type CompareLiveColumn } from '@/utils/compare-stream'
 import { applyToolArgsChunk, applyToolDuration, applyToolOutput, applyToolProgress, applyToolResult, toolStatusLabel, extractToolTarget, nextNodeId } from '@/utils/agent-flow'
 import { errMsg } from '@/utils/i18n-error'
 import { applyAgentStreamError } from '@/utils/api-error-display'
@@ -907,9 +907,9 @@ import ElapsedBadge from '@/components/chat/ElapsedBadge.vue'
 import { markTurnAborted, requestAgentStop } from '@/utils/turn-abort'
 import PlanCapsule from '@/components/chat/PlanCapsule.vue'
 import GoalBar from '@/components/chat/GoalBar.vue'
+import { isGoalFeatureEnabled } from '@/utils/goal-feature'
 
-/** Goals are on by default; `VITE_GOALS=0` is the escape hatch. */
-const goalsEnabled = import.meta.env.VITE_GOALS !== '0'
+const goalsEnabled = isGoalFeatureEnabled(import.meta.env.VITE_GOALS)
 
 /** The goal editor lives inside GoalBar; `/goal` and the AI proposal both open it there. */
 const goalBarRef = ref<{ openCreate: () => void } | null>(null)
@@ -1199,7 +1199,7 @@ function selectArtifact(a: ArtifactItem) {
   nextTick(() => inputRef.value?.focus())
 }// 流式对比打字状态：compareActiveId 关联当前生成中的消息；live 列逐模型累积
 const compareActiveId = ref('')
-const compareLive = ref<Array<{ id: string; label: string; text: string; done: boolean }>>([])
+const compareLive = ref<CompareLiveColumn[]>([])
 const compareLiveReco = ref('')
 const compareLiveFinished = ref(false)
 /** 模型选择面板：展平 modelSelectOptions（分组项展开 children）得到可选列表 */
@@ -2302,8 +2302,7 @@ async function doSend(text: string, files: Attachment[]) {
       .map((m) => buildAPIMessage(m))
 
     if (compareMode.value) {
-      await sendCompare(assistantMsg, apiMessages, session?.id)
-      turnCompleted = true
+      turnCompleted = await sendCompare(assistantMsg, apiMessages, session?.id)
     } else if (agentMode.value) {
       // 视觉多模态：图片附件 → 传给后端注入 vision 模型（2026-08-23）
       const imgList = files.filter((f) => f.type.startsWith('image/')).map((f) => ({ name: f.name, url: f.url }))
@@ -2435,82 +2434,42 @@ async function sendCompare(assistantMsg: ChatMessage, apiMessages: Array<{ role:
   compareLiveReco.value = ''
   compareLiveFinished.value = false
   compareActiveId.value = assistantMsg.id
-
-  const compareSignal = abortController.value?.signal
-  const resp = await fetch('/api/chat/compare-stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal: compareSignal,
-    body: JSON.stringify({
-      messages: apiMessages,
-      models: compareModels.value.length > 0 ? compareModels.value : undefined,
-      providerConfigs: configs,
-    }),
-  })
-  if (!resp.ok) {
-    const d = await resp.json().catch(() => ({}))
-    throw new Error(d?.error || `HTTP ${resp.status}`)
-  }
-  if (!resp.body) throw new Error('no body')
-
-  // 解析 SSE 流，逐列增量打字
-  const reader = resp.body.getReader()
-  const decoder = new TextDecoder()
-  let buf = ''
-  const upsert = (id: string, text: string) => {
-    const col = compareLive.value.find((c) => c.id === id)
-    if (col) col.text += text
-    else compareLive.value.push({ id, label: id.replace(/^ls-/, ''), text, done: false })
-  }
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    const lines = buf.split('\n')
-    buf = lines.pop() || ''
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue
-      try {
-        const d = JSON.parse(line.slice(6))
-        if (d.t === 'd') upsert(d.id, d.text)
-        else if (d.t === 'done') {
-          const col = compareLive.value.find((c) => c.id === d.id)
-          if (col) col.done = true
-          else compareLive.value.push({ id: d.id, label: d.label || d.id, text: '', done: true })
-        } else if (d.t === 'reco') {
-          compareLiveReco.value = d.text
-        } else if (d.t === 'end') {
-          compareLiveFinished.value = true
-        }
-      } catch { /* 跳过坏行 */ }
+  // Capture run-local columns and controller before another session can start.
+  const columns = compareLive.value, compareSignal = abortController.value?.signal
+  let recommendation = '', completed = false
+  try {
+    const resp = await fetch('/api/chat/compare-stream', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: compareSignal,
+      body: JSON.stringify({ messages: apiMessages, models: compareModels.value.length > 0 ? compareModels.value : undefined, providerConfigs: configs }),
+    })
+    if (!resp.ok) { const d = await resp.json().catch(() => ({})); throw new Error(d?.error || `HTTP ${resp.status}`) }
+    if (!resp.body) throw new Error('no body')
+    await readCompareStream(resp.body, columns, text => {
+      recommendation = text
+      if (compareActiveId.value === assistantMsg.id) compareLiveReco.value = text
+    }, () => {
+      completed = true
+      if (compareActiveId.value === assistantMsg.id) compareLiveFinished.value = true
+    })
+    return columns.some(column => column.done && !column.error && column.text.trim())
+  } catch (error) {
+    if (error instanceof Error && error.message === 'compare_stream_interrupted') throw new Error(t('chat.compareInterrupted'))
+    throw error
+  } finally {
+    // Persist partial results into the originating session, even after a stop,
+    // disconnect, or a switch to a different conversation.
+    if (completed || columns.some(column => column.text || column.error)) {
+      const data = snapshotCompareColumns(columns, recommendation, t('chat.compareInterrupted'))
+      const cur = (sessionId ? chatStore.messages.get(sessionId) : messages.value)?.find(m => m.id === assistantMsg.id)
+      if (cur) {
+        cur.content = JSON.stringify(data)
+        cur.status = completed ? 'complete' : 'error'
+        cur.tokenCount = estimateTokens(data.results.reduce((sum, result) => sum + result.content.length, 0))
+        cur.tokenEstimated = true
+      }
     }
+    if (compareActiveId.value === assistantMsg.id) { compareLive.value = []; compareLiveReco.value = ''; compareLiveFinished.value = false; compareActiveId.value = '' }
   }
-
-  // 组装完整结果 → 存消息（历史加载时静态渲染）
-  const data = {
-    results: compareLive.value.map((c) => ({
-      id: c.id,
-      model: c.id.replace(/^ls-/, ''),
-      label: c.label,
-      content: c.text,
-      error: c.done ? '' : 'stream failed',
-    })),
-    recommendation: compareLiveReco.value,
-  }
-  const cur = messages.value.find((m) => m.id === assistantMsg.id)
-  if (cur) {
-    cur.content = JSON.stringify(data)
-    cur.status = 'complete'
-    const totalLen = data.results.reduce((s: number, r: any) => s + (r.content || '').length, 0)
-    cur.tokenCount = estimateTokens(totalLen)
-    cur.tokenEstimated = true
-    if (sessionId) chatStore.persistMessageById(sessionId, assistantMsg.id)
-  }
-  // 清理打字状态
-  compareLive.value = []
-  compareLiveReco.value = ''
-  compareLiveFinished.value = false
-  compareActiveId.value = ''
 }
 
 /**
@@ -2544,7 +2503,7 @@ async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ 
     const res = await fetch('/api/chat/agent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: apiMessages, model: appStore.currentModel, resumeCheckpoint, sessionId, language: locale.value, images: images && images.length > 0 ? images : undefined, bgResume }),
+      body: JSON.stringify({ messages: apiMessages, model: appStore.currentModel, resumeCheckpoint, sessionId, language: locale.value, images: images && images.length > 0 ? images : undefined, bgResume, goalProposalAvailable: goalsEnabled && !isMobile.value }),
       signal: runSignal,
     })
     if (!res.ok) {
@@ -2795,6 +2754,7 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       // 打字机：模型输出正文（可能是工具间简短说明，也可能是最终报告）
       const text = data.text || ''
       if (!text) break
+      applyResponseTextItem(msg, data, 'delta')
       aiStatus.value = 'chat.statusGenerating'
       // 2026-08-29 超级协作平台：把待应用的 actor 落到这条 assistant 消息
       if (pendingActor && msg && msg.role === 'assistant') {
@@ -2822,7 +2782,12 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       // 后端在流读完后的完整内容：同步 content（持久化/历史），但不打断打字机。
       // A1：`error: true` 的 content 是错误提示，绝不能写进 content（那是答案的唯一真相）——后端已改走 error.hint。
       if (data.error) break
+      applyResponseTextItem(msg, data, 'snapshot')
       msg.content = data.content
+      break
+    }
+    case 'response_item_completed': {
+      completeResponseTextItem(msg, data)
       break
     }
     case 'file_created': {

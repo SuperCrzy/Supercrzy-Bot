@@ -9,6 +9,16 @@ describe('error-classifier', () => {
     expect(c.shouldFallback).toBe(true)
   })
 
+  it('429 with explicit exhausted balance is billing, while ordinary rate limits stay retryable', () => {
+    const quota = classifyApiError({ message: 'API error 429: {"error":{"message":"suspended due to insufficient balance","type":"exceeded_current_quota_error"}}' })
+    expect(quota.reason).toBe('billing')
+    expect(quota.retryable).toBe(false)
+    expect(quota.shouldRotateCredential).toBe(false)
+    const throttled = classifyApiError({ status: 429, message: 'rate limit exceeded; try again later' })
+    expect(throttled.reason).toBe('rate_limit')
+    expect(throttled.retryable).toBe(true)
+  })
+
   it('401 → auth 不可重试需轮换凭据', () => {
     const c = classifyApiError({ status: 401, message: 'Invalid API key' })
     expect(c.reason).toBe('auth')

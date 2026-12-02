@@ -67,10 +67,12 @@
              ③ detail    —— 用户点开"就地弹层"：完整过程卡片平铺（"展开即全部"） -->
         <template v-else-if="seg.kind === 'process'">
           <!-- 折叠条：折叠态与详情态常驻（详情态 open 样式，可点击收起）；流式态由状态行承担，不重复出现 -->
-          <div
+          <button
             v-if="segMode(si) !== 'live'"
+            type="button"
             class="process-collapse-bar"
             :class="{ open: segMode(si) === 'detail' }"
+            :aria-expanded="segMode(si) === 'detail'"
             @click="toggleSegment(si)"
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -80,7 +82,7 @@
             <span v-if="segSummary(seg)" class="pc-summary">{{ segSummary(seg) }}</span>
             <span v-if="foldElapsedText && si === lastProcessIndex" class="pc-duration">{{ foldElapsedText }}</span>
             <svg class="pc-arrow" :class="{ down: segMode(si) === 'detail' }" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
-          </div>
+          </button>
 
           <!-- ② 流式态：已完成动作留痕（B1）+ 单行原地演进（动作变化 → 旧滑出 + 新滑入 + 扫光）+ 实时 ± 数字 -->
           <template v-if="segMode(si) === 'live'">
@@ -987,6 +989,10 @@ function shouldCollapse(msg: ChatMessage): boolean {
   border-color: var(--accent);
   color: var(--text-primary);
   background: var(--bg-hover);
+}
+.process-collapse-bar:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 /* 展开态：折叠条保持可见（可点击收起），视觉区分 + 箭头朝上 */
 .process-collapse-bar.open {

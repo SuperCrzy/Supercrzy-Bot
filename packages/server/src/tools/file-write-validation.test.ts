@@ -65,7 +65,4 @@ describe('file_write argument validation', () => {
       expect(artifacts).toBe(1)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
-  // A single write is still not crash-atomic; a metadata-preserving recovery
-  // strategy and a disk-failure test are required before this is enabled.
-  it.todo('preserves original content on process crash or partial disk-write failure')
 })

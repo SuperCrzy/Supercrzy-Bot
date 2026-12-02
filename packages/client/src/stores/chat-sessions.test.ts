@@ -207,6 +207,49 @@ describe('chat session loading', () => {
     expect(chat.messages.get('a')?.[0].deliverySummary).toEqual(deliverySummary)
   })
 
+  it('preserves structured response items across persistence without requiring legacy flow', async () => {
+    let saved: any
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST') { saved = JSON.parse(String(init.body)); return Response.json({}) }
+      if (String(input) === '/api/sessions/a') return Response.json({ messages: [{ ...saved, created_at: '2026-01-01', attachments: JSON.stringify(saved.attachments) }] })
+      return Response.json({})
+    }))
+    const chat = useChatStore()
+    const responseItems = [{ runId: 'r', turnId: 't', itemId: 'i', phase: 'unknown' as const, text: '已检查资料' }]
+    chat.messages.set('a', [{ id: 'm', role: 'assistant', content: '结果', createdAt: '2026-01-01', responseItems }])
+    await chat.persistLastMessage('a')
+    await chat.loadMessages('a')
+    expect(chat.messages.get('a')?.[0].responseItems).toEqual(responseItems)
+  })
+
+  it('keeps legacy tool flow, attachments and separate response items together after reload', async () => {
+    let saved: any
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST') { saved = JSON.parse(String(init.body)); return Response.json({}) }
+      if (String(input) === '/api/sessions/a') return Response.json({ messages: [{ ...saved, created_at: '2026-01-01', attachments: JSON.stringify(saved.attachments) }] })
+      return Response.json({})
+    }))
+    const chat = useChatStore()
+    const attachments = [{ id: 'file-1', name: 'report.txt', type: 'text/plain', size: 10, url: '/report.txt' }]
+    const flow: any[] = [
+      { id: 'text-1', kind: 'text', text: '先检查。' },
+      { id: 'tool-1', kind: 'tool', tool: { id: 'call-1', name: 'file_read', status: 'success', result: '已读取' } },
+      { id: 'text-2', kind: 'text', text: '最终结果。' },
+    ]
+    const responseItems = [
+      { runId: 'run', turnId: 'turn-1', itemId: 'item-1', phase: 'unknown' as const, text: '先检查。', disposition: 'tool_calls' as const },
+      { runId: 'run', turnId: 'turn-2', itemId: 'item-2', phase: 'unknown' as const, text: '最终结果。', disposition: 'reply' as const },
+    ]
+    chat.messages.set('a', [{ id: 'm', role: 'assistant', content: '最终结果。', createdAt: '2026-01-01', attachments, flow, responseItems }])
+    await chat.persistLastMessage('a')
+    expect(saved.attachments.attachments).toEqual(attachments)
+    await chat.loadMessages('a')
+    const restored = chat.messages.get('a')?.[0]
+    expect(restored?.flow).toEqual(flow)
+    expect(restored?.responseItems).toEqual(responseItems)
+    expect(JSON.parse(String(restored?.attachments)).attachments).toEqual(attachments)
+  })
+
   it('clears a save warning when its message is removed', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 503 })))
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {})

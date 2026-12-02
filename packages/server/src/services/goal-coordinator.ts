@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3'
 import { appendGoalEvent, claimGoalRun, getOpenPersistentGoal, recordGoalProgress, requestGoalPause, settleGoalRun, type PersistentGoal } from './persistent-goals'
 
 export type GoalRunResult = { outcome: 'paused' | 'waiting_user' | 'interrupted'; summary: string; progressFingerprint?: string }
-export type GoalExecutionOptions = { model?: string; language?: string }
+export type GoalExecutionOptions = { model?: string; language?: string; maxGoalTurns?: number }
 export type GoalRunner = (input: { goal: PersistentGoal; runId: string; signal: AbortSignal; emit: (event: string, payload: unknown) => void; options?: GoalExecutionOptions }) => Promise<GoalRunResult>
 
 /** Coordinates one owned run. A runner must resolve only after its work actually stops. */
@@ -11,6 +11,7 @@ export class GoalCoordinator {
   constructor(private readonly db: Database.Database, private readonly runner: GoalRunner | { create: () => GoalRunner }) {}
 
   start(sessionId: string, goalId: string, version: number, options?: GoalExecutionOptions): { runId: string; completion: Promise<void> } | undefined {
+    if (options?.maxGoalTurns !== undefined && (!Number.isSafeInteger(options.maxGoalTurns) || options.maxGoalTurns < 1 || options.maxGoalTurns > 10)) return undefined
     const goal = getOpenPersistentGoal(this.db, sessionId)
     if (!goal || goal.id !== goalId || goal.version !== version || this.running.has(goalId)) return undefined
     const runner = typeof this.runner === 'function' ? this.runner : this.runner.create()
@@ -24,7 +25,7 @@ export class GoalCoordinator {
     const completion = Promise.resolve().then(async () => {
       let currentGoal = goal
       const seen = new Set<string>()
-      const maxTurns = 3
+      const maxTurns = options?.maxGoalTurns ?? 3
       for (let turn = 0; turn < maxTurns; turn++) {
         if (controller.signal.aborted) { settleGoalRun(this.db, goalId, runId, 'paused', currentGoal.last_result); return }
         const result = await runner({ goal: currentGoal, runId, signal: controller.signal, emit, options })

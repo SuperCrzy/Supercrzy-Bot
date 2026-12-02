@@ -42,6 +42,17 @@ const BILLING_PATTERNS = [
   /exceed.*limit/i,
 ]
 
+// Some providers use 429 for a suspended billing account rather than a
+// transient rate limit. Keep this list narrow: generic "limit exceeded" can
+// also mean ordinary per-minute throttling and must remain retryable.
+const BILLING_429_PATTERNS = [
+  /insufficient[\s_-]*(?:balance|credit|quota)/i,
+  /(?:balance|credit)[\s_-]*insufficient/i,
+  /exceeded_current_quota_error/i,
+  /billing_hard_limit_reached/i,
+  /余额不足|欠费|额度已用尽/i,
+]
+
 const AUTH_PATTERNS = [
   /invalid.*api.*key/i,
   /unauthorized/i,
@@ -127,6 +138,9 @@ export function classifyApiError(err: any): ClassifiedError {
   }
 
   if (status === 429) {
+    if (BILLING_429_PATTERNS.some(p => p.test(message) || p.test(body))) {
+      return { reason: 'billing', retryable: false, shouldFallback: true, shouldCompress: false, shouldRotateCredential: false, message }
+    }
     return {
       reason: 'rate_limit',
       retryable: true,

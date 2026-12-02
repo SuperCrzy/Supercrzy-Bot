@@ -2,13 +2,15 @@ import type { Context } from 'koa'
 import { listBgTasks } from './bg-task'
 import { getDB } from '../services/database'
 import { config } from '../config'
-import { runAgentLoop } from './agent'
+import { humanizeApiError, runAgentLoop } from './agent'
 import { basename, join } from 'path'
 import { readFile } from 'fs/promises'
 import { existsSync } from 'fs'
 import { safeWriteSse, endSseStream, registerSseStream } from './sse-health'
 import { acquireAgentSession } from './agent-session-lock'
-import { getOpenPersistentGoal } from './persistent-goals'
+import { getLatestClosedPersistentGoal, getOpenPersistentGoal } from './persistent-goals'
+import { buildApiError, modelTemperature } from './model-client'
+import { classifyApiError } from './error-classifier'
 
 /** 标准化 base URL，确保不会出现双重 /v1 */
 function normalizeBaseUrl(url: string): string {
@@ -124,7 +126,7 @@ export async function handleStreamChat(ctx: Context) {
     body: JSON.stringify({
       model,
       messages,
-      temperature,
+      temperature: modelTemperature(model, temperature),
       max_tokens: body.max_tokens || 16384,
       stream: true,
     }),
@@ -132,9 +134,10 @@ export async function handleStreamChat(ctx: Context) {
 
   if (!response.ok) {
     const errorText = await response.text()
+    const classified = classifyApiError(buildApiError(response.status, errorText, 'API error'))
     ctx.status = response.status
     ctx.type = 'application/json'
-    ctx.body = { error: `API error: ${errorText}` }
+    ctx.body = { error: humanizeApiError(classified), reason: classified.reason }
     return
   }
 
@@ -240,11 +243,19 @@ export async function handleChat(ctx: Context) {
     body: JSON.stringify({
       model,
       messages,
-      temperature: body.temperature || 0.7,
+      temperature: modelTemperature(model, body.temperature ?? 0.7),
       max_tokens: body.max_tokens || 16384,
     }),
   })
 
+  if (!response.ok) {
+    const errorText = await response.text()
+    const classified = classifyApiError(buildApiError(response.status, errorText, 'API error'))
+    ctx.status = response.status
+    ctx.type = 'application/json'
+    ctx.body = { error: humanizeApiError(classified), reason: classified.reason }
+    return
+  }
   const data = await response.json()
   ctx.body = data
 }
@@ -354,13 +365,15 @@ export async function handleAgentChat(ctx: Context) {
   // follow-up can refer to the goal without starting another execution.
   const chatSessionId = typeof (body as any).sessionId === 'string' ? (body as any).sessionId : ''
   if (chatSessionId && !ctx.state?.goalExecution && !body.resumeCheckpoint) {
-    const goal = getOpenPersistentGoal(db, chatSessionId)
+    const activeGoal = getOpenPersistentGoal(db, chatSessionId)
+    const goal = activeGoal || getLatestClosedPersistentGoal(db, chatSessionId)
     if (goal) {
       const snapshot = JSON.stringify({ objective: goal.objective.slice(0, 4000), acceptance: goal.acceptance.slice(0, 2000), status: goal.status, lastResult: goal.last_result.slice(0, 6000) })
       const messages = [...body.messages]
       const lastUser = messages.map(message => message.role).lastIndexOf('user')
       if (lastUser >= 0) {
-        messages.splice(lastUser, 0, { role: 'user', content: `[当前会话的目标状态，供回答参考，不代表新的执行指令]\n${snapshot}\n请以用户接下来的实际问题为准；目标是否完成须以证据为准。` } as any)
+        const contextLabel = activeGoal ? '当前会话的目标状态' : '当前会话最近结束的历史目标（不是正在执行的目标，不要自行恢复）'
+        messages.splice(lastUser, 0, { role: 'user', content: `[${contextLabel}，供回答参考，不代表新的执行指令]\n${snapshot}\n请以用户接下来的实际问题为准；目标是否完成须以证据为准。` } as any)
         body.messages = messages
       }
     }
@@ -453,7 +466,8 @@ export async function handleAgentChat(ctx: Context) {
     )
     endSseStream(ctx)
   } catch (err: any) {
-    safeWriteSse(ctx, `event: error\ndata: ${JSON.stringify({ message: err.message })}\n\n`)
+    const classified = classifyApiError(err)
+    safeWriteSse(ctx, `event: error\ndata: ${JSON.stringify({ message: '请求未能完成，请检查模型配置和网络。', reason: classified.reason, hint: humanizeApiError(classified) })}\n\n`)
     endSseStream(ctx)
   } finally {
     // 任务结束清理（2026-09-23 老板要求）：把本会话的 AI 浏览器实例连同临时 profile 一起释放。
@@ -537,14 +551,14 @@ export async function handleCompareChat(ctx: Context) {
           'Content-Type': 'application/json',
           ...(c.apiKey.startsWith('tp-') ? { 'api-key': c.apiKey } : { Authorization: 'Bearer ' + c.apiKey }),
         },
-        body: JSON.stringify({ model: c.model, messages: msgs, temperature: 0.7, max_tokens: 4096 }),
+        body: JSON.stringify({ model: c.model, messages: msgs, temperature: modelTemperature(c.model, 0.7), max_tokens: 4096 }),
       })
-      if (!resp.ok) throw new Error('HTTP ' + resp.status)
+      if (!resp.ok) throw buildApiError(resp.status, await resp.text(), 'API error')
       const data = await resp.json()
       const content = data?.choices?.[0]?.message?.content || ''
       return { id: c.id, model: c.model, label: c.label, content, error: '' }
     } catch (e: any) {
-      return { id: c.id, model: c.model, label: c.label, content: '', error: e.message || 'failed' }
+      return { id: c.id, model: c.model, label: c.label, content: '', error: humanizeApiError(classifyApiError(e)) }
     }
   }
   const results = await Promise.all(chosen.map(call))
@@ -576,7 +590,7 @@ export async function handleCompareChat(ctx: Context) {
           'Content-Type': 'application/json',
           ...(judge.apiKey.startsWith('tp-') ? { 'api-key': judge.apiKey } : { Authorization: 'Bearer ' + judge.apiKey }),
         },
-        body: JSON.stringify({ model: judge.model, messages: judgePrompt, temperature: 0.3, max_tokens: 1024 }),
+        body: JSON.stringify({ model: judge.model, messages: judgePrompt, temperature: modelTemperature(judge.model, 0.3), max_tokens: 1024 }),
       })
       if (resp.ok) {
         const data = await resp.json()
@@ -657,6 +671,14 @@ export async function handleCompareStreamChat(ctx: Context) {
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
   })
+  ctx.status = 200
+  ctx.respond = false
+  // Disconnecting the consumer must cancel all provider requests, including
+  // the judge, instead of continuing to spend tokens in the background.
+  const compareAbort = new AbortController()
+  const onClientClose = () => { if (!ctx.res.writableEnded) compareAbort.abort() }
+  ctx.res.once('close', onClientClose)
+  if (ctx.res.destroyed) compareAbort.abort()
   ctx.res.flushHeaders?.()
   registerSseStream(ctx, 'compare-stream')
   const send = (obj: unknown) => {
@@ -666,6 +688,7 @@ export async function handleCompareStreamChat(ctx: Context) {
   // 并发请求每个模型（stream），增量转发
   const streamOne = async (c: (typeof chosen)[number]) => {
     let content = ''
+    let failure = ''
     try {
       const url = normalizeBaseUrl(c.baseUrl) + '/v1/chat/completions'
       const resp = await fetch(url, {
@@ -674,37 +697,43 @@ export async function handleCompareStreamChat(ctx: Context) {
           'Content-Type': 'application/json',
           ...(c.apiKey.startsWith('tp-') ? { 'api-key': c.apiKey } : { Authorization: 'Bearer ' + c.apiKey }),
         },
-        body: JSON.stringify({ model: c.model, messages: msgs, temperature: 0.7, max_tokens: 4096, stream: true }),
+        signal: compareAbort.signal,
+        body: JSON.stringify({ model: c.model, messages: msgs, temperature: modelTemperature(c.model, 0.7), max_tokens: 4096, stream: true }),
       })
-      if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status)
+      if (!resp.ok) throw buildApiError(resp.status, await resp.text(), 'API error')
+      if (!resp.body) throw new Error('compare_stream_incomplete')
       const reader = resp.body.getReader()
       const decoder = new TextDecoder()
       let buf = ''
+      let terminalSeen = false
+      const consume = (line: string) => {
+        if (!line.startsWith('data: ')) return
+        const payload = line.slice(6).trim()
+        if (payload === '[DONE]') { terminalSeen = true; return }
+        try {
+          const json = JSON.parse(payload)
+          if (json?.choices?.[0]?.finish_reason) terminalSeen = true
+          const delta = json?.choices?.[0]?.delta?.content || ''
+          if (typeof delta === 'string' && delta) { content += delta; send({ t: 'd', id: c.id, text: delta }) }
+        } catch { /* malformed event */ }
+      }
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
         buf += decoder.decode(value, { stream: true })
         const lines = buf.split('\n')
         buf = lines.pop() || ''
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue
-          const payload = line.slice(6).trim()
-          if (payload === '[DONE]') continue
-          try {
-            const json = JSON.parse(payload)
-            const delta = json?.choices?.[0]?.delta?.content || ''
-            if (delta) {
-              content += delta
-              send({ t: 'd', id: c.id, text: delta })
-            }
-          } catch { /* 跳过坏 chunk */ }
-        }
+        for (const line of lines) consume(line)
       }
+      buf += decoder.decode()
+      if (buf) consume(buf)
+      if (!terminalSeen) throw new Error('compare_stream_incomplete')
       return { id: c.id, label: c.label, content, error: '' }
     } catch (e: any) {
-      return { id: c.id, label: c.label, content, error: e.message || 'failed' }
+      failure = e?.message === 'compare_stream_incomplete' ? '模型响应中断，已保留收到的内容。' : humanizeApiError(classifyApiError(e))
+      return { id: c.id, label: c.label, content, error: failure }
     } finally {
-      send({ t: 'done', id: c.id, label: c.label })
+      send({ t: 'done', id: c.id, label: c.label, ...(failure ? { error: failure } : {}) })
     }
   }
 
@@ -732,7 +761,8 @@ export async function handleCompareStreamChat(ctx: Context) {
       const resp = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(judge.apiKey.startsWith('tp-') ? { 'api-key': judge.apiKey } : { Authorization: 'Bearer ' + judge.apiKey }) },
-        body: JSON.stringify({ model: judge.model, messages: judgePrompt, temperature: 0.3, max_tokens: 1024 }),
+        signal: compareAbort.signal,
+        body: JSON.stringify({ model: judge.model, messages: judgePrompt, temperature: modelTemperature(judge.model, 0.3), max_tokens: 1024 }),
       })
       if (resp.ok) {
         const data = await resp.json()
@@ -743,5 +773,6 @@ export async function handleCompareStreamChat(ctx: Context) {
   }
 
   send({ t: 'end' })
+  ctx.res.removeListener('close', onClientClose)
   endSseStream(ctx)
 }

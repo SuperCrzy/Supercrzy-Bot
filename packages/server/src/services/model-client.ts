@@ -22,6 +22,11 @@ export function normalizeBaseUrl(url: string): string {
   return url.replace(/\/v1\/?$/, '')
 }
 
+/** The configured Kimi K3 endpoint rejects any temperature other than 1. */
+export function modelTemperature(model: string, requested: number): number {
+  return model.trim().toLowerCase() === 'kimi-k3' ? 1 : requested
+}
+
 function buildAuthHeaders(apiKey: string): Record<string, string> {
   return {
     'Content-Type': 'application/json',
@@ -88,7 +93,7 @@ export async function chatCompletion(o: ChatCompletionOpts): Promise<string | nu
     const body = JSON.stringify({
       model: o.model,
       messages: o.messages,
-      temperature: o.temperature ?? 0.3,
+      temperature: modelTemperature(o.model, o.temperature ?? 0.3),
       ...(o.maxTokens ? { max_tokens: o.maxTokens } : {}),
     })
     const res = await requestChat({ baseUrl: o.baseUrl, apiKey: o.apiKey, body, signal: o.signal })

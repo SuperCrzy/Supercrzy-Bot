@@ -7,7 +7,7 @@
  * - 中间检查点：每 N 轮落盘状态，超限可从检查点续跑
  * - Planner 模式：复杂任务先规划再执行
  */
-import { randomUUID } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import os from 'os'
 import { join } from 'path'
 import { writeFile, mkdir, appendFile } from 'fs/promises'
@@ -15,7 +15,7 @@ import { existsSync, readdirSync } from 'fs'
 import type { Context } from 'koa'
 import { config } from '../config'
 import { rankMemories, memoryRankedSearch, selectMemoryCandidates, applyCategoryQuota } from './memory-search'
-import { requestChat, chatCompletion, normalizeBaseUrl, buildApiError } from './model-client'
+import { requestChat, chatCompletion, normalizeBaseUrl, buildApiError, modelTemperature } from './model-client'
 import { getDB } from '../services/database'
 import { toolDefinitions, executeToolCalls, type ToolCall, type ToolResultWithMeta, type ToolExecCtx, DEFERRED_TOOLS, classifySensitiveTool, setApprovalWorkspaceRoot, SENSITIVE_TOOLS } from './tools'
 import { createCapabilityManifest, addCapability, countBySourceKind, type CapabilityManifest } from './capability-manifest'
@@ -25,6 +25,7 @@ import { upsertMemory } from './memory-service'
 import { safeWriteSse } from './sse-health'
 import { isRemoteRunStopRequested } from './remote-run-control'
 import { waitForToolBatch } from './tool-batch-wait'
+import { isGoalNetworkEvidence } from './goal-network-evidence'
 import { delayUntilAbort } from './abortable-delay'
 import {
   createTask as createTaskState,
@@ -253,7 +254,7 @@ function normalizeQuestionOptions(options: any): string[] {
  * 真实原因是 402 余额不足时用户完全无从下手，只会觉得"这么简单的任务都搞不定"。
  */
 export function humanizeApiError(c: { reason: string; message: string }): string {
-  const detail = (c.message || '').slice(0, 300)
+  const detail = safeProviderErrorDetail(c.message)
   // 兜底文案里不要把机器标识（unknown / tool_sequence）直接抛给用户
   const REASON_LABEL: Record<string, string> = {
     unknown: '未能归类的错误',
@@ -265,9 +266,9 @@ export function humanizeApiError(c: { reason: string; message: string }): string
   switch (c.reason) {
     case 'billing':
       return [
-        '**账户余额不足 / 额度已用尽**，本次请求被服务商拒绝（HTTP 402）。',
+        '**账户余额不足 / 额度已用尽**，本次请求被服务商拒绝。',
         '',
-        '这不是 BOT 的问题，重试和切换模型都无效——请到所用服务商后台充值，或在「设置 → 模型」里换一个可用额度的 API Key。',
+        '请到所用服务商后台检查额度或充值，或在「设置 → 模型」里切换到有可用额度的配置。',
         '',
         '当前进度已保存，充值后可直接继续本次任务。',
         '',
@@ -551,7 +552,13 @@ function getPlanSnapshot(sessionId: string): PlanSnapshot | null {
   }
 }
 
-import { classifyApiError, jitteredBackoff } from './error-classifier'
+import { classifyApiError, extractStatus, jitteredBackoff } from './error-classifier'
+
+/** Provider error bodies may include credentials or account identifiers. */
+function safeProviderErrorDetail(message: unknown): string {
+  const status = extractStatus(undefined, typeof message === 'string' ? message : '')
+  return status ? `HTTP ${status}` : '请检查服务商和网络配置'
+}
 import { finalizePlan } from './plan-finalize'
 import { ToolGuardrailController } from './tool-guardrails'
 import { shouldCompress, compressContext, pruneOldToolResults } from './context-compressor'
@@ -908,7 +915,7 @@ export function setupCapabilityLines(input: {
   return lines
 }
 
-function buildSystemPrompt(basePrompt: string, userMessage: string, model?: string, roleId?: string, sessionWorkspace?: string, uiLanguage?: string): { prompt: string; matchedSkills: Array<{ name: string; name_en: string }>; allowedTools: string[]; manifest: CapabilityManifest } {
+function buildSystemPrompt(basePrompt: string, userMessage: string, model?: string, roleId?: string, sessionWorkspace?: string, uiLanguage?: string, goalProposalAvailable = false): { prompt: string; matchedSkills: Array<{ name: string; name_en: string }>; allowedTools: string[]; manifest: CapabilityManifest } {
   const db = getDB()
 
   // 权威当前日期（北京时间）——注入系统提示，防止模型靠搜索结果/记忆日期反推"今天"（曾把 8/23 当 8/22）
@@ -1000,13 +1007,13 @@ Same-stage consecutive tools need only one lead-in sentence at the start of the 
   // continued across turns. Proposing one is a product decision, not a summary:
   // every condition must hold or the model stays quiet. The bar lives here AND in
   // the tool description, because the model reads whichever it sees first.
-  const goalProposalSection = `\n\n## Proposing a persistent goal (rare — high bar)
+  const goalProposalSection = goalProposalAvailable ? `\n\n## Proposing a persistent goal (rare — high bar)
 A persistent goal is a long-running commitment shown above the input box that the app keeps working toward across turns. Propose one ONLY when ALL of these hold:
 1. The user describes a large project spanning many steps or sessions — an end-to-end build, a migration, a systematic refactor, a long research programme. Not a one-off question, not a single-file edit, not a small fix, not brainstorming.
 2. The user is explicit about the end state: from their own words you can write both a one-sentence objective and measurable acceptance criteria.
 3. This session has no goal yet (when a goal status is injected above, read it first).
 When all three hold: \`tool_search("propose_goal")\` then \`propose_goal(objective, acceptance)\`. Write the objective in the user's language as one concrete sentence; make the acceptance criteria verifiable. Then tell the user in ONE short sentence that the goal is waiting above the input box for confirmation.
-Never call it for routine work, and at most once per session. Never start, resume or complete a goal yourself — only the user's Start click begins execution. If unsure, stay silent: a missing proposal costs nothing, a noisy one teaches the user to ignore the bar.`
+Never call it for routine work, and at most once per session. Never start, resume or complete a goal yourself — only the user's Start click begins execution. If unsure, stay silent: a missing proposal costs nothing, a noisy one teaches the user to ignore the bar.` : ''
 
   // 读取记忆开关
   const memoryEnabledRow = db.prepare('SELECT value FROM settings WHERE key = ?').get('memoryEnabled') as any
@@ -1072,7 +1079,7 @@ Never call it for routine work, and at most once per session. Never start, resum
 - **[按需]** news_search: Search SUPERCRZY's own AI news library (supercrzy.com, real-time, each item has precise publication date + category Models/Business/Hardware/Agents/Open Source/Research). **When the user asks about 最近/今日/最新 AI 动态、模型/硬件/Agent 进展、或具体方向(如 '推理成本' '某模型') — prefer news_search first (time-accurate by built-in dates), then web_search for cross-source depth. After returning, if an item deserves deeper digging, call deep_research on it.**
 - **[按需]** file_exists / file_delete / lint_file / read_me: 文件存在性检查 / 删除 / 内容校验 / 读取网页正文（多数场景已被 file_read、file_write、shell_exec、web_fetch 覆盖）
 - **[按需]** get_goal / task_list: 长任务自查目标与列出任务清单（防跑偏）
-- **[按需]** propose_goal: 为大项目提出持续目标（用户确认后才执行；触发条件见 "Proposing a persistent goal"）
+${goalProposalAvailable ? '- **[按需]** propose_goal: 为大项目提出持续目标（用户确认后才执行；触发条件见 "Proposing a persistent goal"）' : ''}
 - **[按需]** draw_diagram: Draw vector diagrams (architecture/flow/comparison) as SVG, shown instantly in the conversation. **When the user asks you to draw a diagram, chart, architecture, flowchart or illustration — you MUST call this tool and output the SVG code, never replace it with plain-text tables.**
 - **[按需]** generate_image: Generate a real image from a text description. **When the user asks to 生成/画一张图、配图、封面图、示意图(非架构流程图的真实图)，找不到现成图、或任务需要 image 素材时，先 tool_search 加载 generate_image 再调用它**(provider 默认免key pollinations，可在设置配 doubao/gemini 等)。
 - **[按需]** browser: AI 浏览器驾驶. **当任务需要 核实一个网页的精确内容/看真实排版与视觉(截图)/在某个网站内点击、填表、翻页做交互 时——先 tool_search 加载 browser 再用它: navigate 打开 → look 看可点清单 → click/type/back 逐原语推进**, 而非只用摘要 web_search。需要凭据登录时停下交回用户本人。
@@ -1531,7 +1538,8 @@ export async function runAgentLoop(
     console.warn(`[Role] 角色分发失败（回退默认）: ${err.message}`)
   }
 
-  const systemPrompt = buildSystemPrompt(agentConfig.systemPrompt, lastUserContent, agentConfig.model, activeRole?.id, sessionWorkspace, uiLanguage)
+  const goalProposalAvailable = (ctx.request.body as { goalProposalAvailable?: unknown } | undefined)?.goalProposalAvailable === true && !ctx.state?.goalExecution
+  const systemPrompt = buildSystemPrompt(agentConfig.systemPrompt, lastUserContent, agentConfig.model, activeRole?.id, sessionWorkspace, uiLanguage, goalProposalAvailable)
 
   // ---- Playbook 经验注入：匹配同类历史任务，避免重复弯路 ----
   try {
@@ -1739,6 +1747,12 @@ export async function runAgentLoop(
       break
     }
     turn++
+    // One model response is one item within this run. These identifiers are
+    // additive: legacy clients may continue to consume text and tool events.
+    const responseTurnId = randomUUID()
+    const responseItemId = randomUUID()
+    const reasoningItemId = randomUUID()
+    const responseIdentity = { runId: checkpointId, turnId: responseTurnId, itemId: responseItemId, phase: 'unknown' as const }
     const roundDuration = turn > 1 ? Date.now() - roundStartMs : 0
     if (roundDuration > 0) roundDurationsMs.push(roundDuration)
     roundStartMs = Date.now()
@@ -1853,7 +1867,7 @@ export async function runAgentLoop(
       let requestBody = JSON.stringify({
         model: activeModel,
         messages: apiMessages,
-        temperature: agentConfig.temperature,
+        temperature: modelTemperature(activeModel, agentConfig.temperature),
         max_tokens: agentConfig.maxTokens,
         stream: true,
         tools: plainTurn ? undefined : (activeToolDefs.map(t => ({
@@ -1902,10 +1916,10 @@ export async function runAgentLoop(
         const fb = worthFallback ? (readSetting('fallbackModel') || 'deepseek-v4-flash') : ''
         if (!fb || fb === agentConfig.model || modelFallbackUsed) throw err
         modelFallbackUsed = true
-        console.warn(`[Fallback] 主模型 ${agentConfig.model} 失败（${err.message}），切备用 ${fb} 重试`)
-        emitSSE(ctx, 'fallback', { from: agentConfig.model, to: fb, reason: String(err.message).slice(0, 200) })
+        console.warn(`[Fallback] 主模型 ${agentConfig.model} 失败（${preClassified.reason}: ${safeProviderErrorDetail(preClassified.message)}），切备用 ${fb} 重试`)
+        emitSSE(ctx, 'fallback', { from: agentConfig.model, to: fb, reason: `${preClassified.reason}: ${safeProviderErrorDetail(preClassified.message)}` })
         activeModel = fb
-        requestBody = JSON.stringify({ ...JSON.parse(requestBody), model: fb })
+        requestBody = JSON.stringify({ ...JSON.parse(requestBody), model: fb, temperature: modelTemperature(fb, agentConfig.temperature) })
         response = await doFetch(requestBody)
         if (!response.ok) {
           const errorText = await response.text()
@@ -1943,12 +1957,17 @@ export async function runAgentLoop(
             if (ds === "[DONE]") continue
             try {
               const ch = JSON.parse(ds)
+              if (ch.usage) lastUsage = ch.usage
               const dl = ch.choices?.[0]?.delta
               if (dl?.content) {
                 contentBuffer += dl.content
                 // 边收边发：合并窗口够条件就立刻推给前端（详见 content-coalescer.ts）
                 const flushed = contentCoalescer.push(dl.content)
-                if (flushed) emitSSE(ctx, 'content_chunk', { text: flushed })
+                if (flushed) emitSSE(ctx, 'content_chunk', { text: flushed, ...responseIdentity })
+              }
+              if (dl?.reasoning_content) {
+                reasoningBuffer += dl.reasoning_content
+                emitSSE(ctx, 'thinking_chunk', { text: dl.reasoning_content, turn, runId: checkpointId, turnId: responseTurnId, itemId: reasoningItemId })
               }
               if (dl?.tool_calls) {
                 for (const tc of dl.tool_calls) {
@@ -1994,12 +2013,12 @@ export async function runAgentLoop(
               // 进合并窗口后即时 emit —— 替代旧的"轮末 8 字/4ms 回放"
               contentBuffer += delta.content
               const flushed = contentCoalescer.push(delta.content)
-              if (flushed) emitSSE(ctx, 'content_chunk', { text: flushed })
+              if (flushed) emitSSE(ctx, 'content_chunk', { text: flushed, ...responseIdentity })
             }
 
             if (delta?.reasoning_content) {
               reasoningBuffer += delta.reasoning_content
-              emitSSE(ctx, 'thinking_chunk', { text: delta.reasoning_content, turn })
+              emitSSE(ctx, 'thinking_chunk', { text: delta.reasoning_content, turn, runId: checkpointId, turnId: responseTurnId, itemId: reasoningItemId })
             }
 
             if (delta?.tool_calls) {
@@ -2034,9 +2053,10 @@ export async function runAgentLoop(
       //    ⚠️ contentBuffer 仍完整累积：assistantMsg.content（:1710）、轮末 content 事件
       //    （:2034）、记忆抽取与反思都依赖它，别顺手删掉累积那两行。
       const contentTail = contentCoalescer.flush()
-      if (contentTail) emitSSE(ctx, 'content_chunk', { text: contentTail })
+      if (contentTail) emitSSE(ctx, 'content_chunk', { text: contentTail, ...responseIdentity })
 
       if (toolCallBuffer.size > 0) {
+        if (contentBuffer) emitSSE(ctx, 'response_item_completed', { ...responseIdentity, disposition: 'tool_calls' })
         const toolCalls = Array.from(toolCallBuffer.values()).map(tc => ({
           id: tc.id || randomUUID(),
           type: 'function' as const,
@@ -2120,6 +2140,7 @@ export async function runAgentLoop(
             name: tc.function.name,
             arguments: tc.function.arguments,
             id: tc.id,
+            runId: checkpointId, turnId: responseTurnId,
             // 只有真要问用户的才是 pending（计划里已定好，见 tool-approval-plan.ts）
             status: planned.status,
             createTime: Date.now(),  // P0-7：工具真实执行时刻（前端持久化，历史重放订正耗时）
@@ -2230,6 +2251,7 @@ export async function runAgentLoop(
             emitSSE(ctx, 'tool_output', { toolCallId, chunk })
           },
           sessionId: sessionId || undefined,
+          goalProposalAvailable,
           // AskQuestion：提问挂起等待答复 + 推送给前端展示（options 归一化防模型传对象数组 → 前端 [object Object]，2026-08-27）
           askQuestion: async (qid, question, options) => {
             emitSSE(ctx, 'question', { id: qid, question, options: normalizeQuestionOptions(options) })
@@ -2345,6 +2367,9 @@ export async function runAgentLoop(
             name: toolName,
             content: result.content.slice(0, 500),
             tool_call_id: result.tool_call_id,
+            runId: checkpointId, turnId: responseTurnId,
+            ...(ctx.state?.goalExecution && toolName === 'file_read' && !result.skipped && !result.dispatchError ? { readbackHash: createHash('sha256').update(result.content, 'utf8').digest('hex') } : {}),
+            ...(ctx.state?.goalExecution && ['web_search', 'web_fetch'].includes(toolName) ? { networkEvidence: !result.skipped && !result.dispatchError && isGoalNetworkEvidence(toolName, result.content), networkHash: createHash('sha256').update(result.content, 'utf8').digest('hex') } : {}),
             ...(result.skipped ? { status: 'cancelled' } : (result.dispatchError || failedWrite) ? { status: 'error' } : {}),
           })
           if (result.duration) {
@@ -2424,7 +2449,8 @@ export async function runAgentLoop(
                 fallbackContent = `*（模型进行了推理但未生成格式化回复，以下是推理摘要）*\n\n${cleaned.slice(0, 800)}${cleaned.length > 800 ? '...' : ''}`
               }
             }
-            emitSSE(ctx, 'content', { content: fallbackContent })
+            emitSSE(ctx, 'content', { content: fallbackContent, ...responseIdentity })
+            emitSSE(ctx, 'response_item_completed', { ...responseIdentity, disposition: 'reply' })
             finished = true
             break
           }
@@ -2440,7 +2466,8 @@ export async function runAgentLoop(
 
         // ---- 非空内容：正常收尾 ----
         finished = true
-        emitSSE(ctx, 'content', { content: contentBuffer })
+        emitSSE(ctx, 'content', { content: contentBuffer, ...responseIdentity })
+        emitSSE(ctx, 'response_item_completed', { ...responseIdentity, disposition: 'reply' })
 
         const finalMsg: AgentMessage = { role: 'assistant', content: contentBuffer }
         if (reasoningBuffer) finalMsg.reasoning_content = reasoningBuffer
@@ -2499,7 +2526,7 @@ export async function runAgentLoop(
         break
       }
       const classified = classifyApiError(err)
-      console.warn(`[Agent] Error (${classified.reason}): ${classified.message.slice(0, 200)}`)
+      console.warn(`[Agent] Error (${classified.reason}): ${safeProviderErrorDetail(classified.message)}`)
 
       // ---- 上下文溢出：压缩后重试 ----
       if (classified.shouldCompress && compressionAttempts < 3) {
@@ -2522,7 +2549,7 @@ export async function runAgentLoop(
         // 顺序又是 error→content ⇒ 本轮已产出的答案在持久化时被错误文案整体替换。
         // 现改为随 error 事件下发 `hint`，前端只渲染成 stopReason 横幅，正文一个字都不动。
         emitSSE(ctx, 'error', {
-          message: `[${classified.reason}] ${classified.message.slice(0, 200)}`,
+          message: `[${classified.reason}] ${safeProviderErrorDetail(classified.message)}`,
           needFallback: true,
           reason: classified.reason,
           hint: humanizeApiError(classified),
@@ -2593,7 +2620,7 @@ export async function runAgentLoop(
         // 不可重试的错误
         // 2026-10-22 修（A1）：提示走 error.hint，不再写 content（同前两处）。
         emitSSE(ctx, 'error', {
-          message: `[${classified.reason}] ${classified.message.slice(0, 200)}`,
+          message: `[${classified.reason}] ${safeProviderErrorDetail(classified.message)}`,
           reason: classified.reason,
           hint: humanizeApiError(classified),
         })

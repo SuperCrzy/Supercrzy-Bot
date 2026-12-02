@@ -50,6 +50,32 @@ describe('goal runtime through chat handler', () => {
     expect(messages[0].content).toContain('已修复按钮')
     expect(ctx.request.body.messages).toHaveLength(2)
   })
+  it('retains the latest closed goal as history and prioritizes a new active goal', async () => {
+    const db = getDB(), previous = createPersistentGoal(db, 'session', '之前的桌面目标', '验证通过')
+    const { claimGoalRun, settleGoalRun, completeStoppedGoal } = await import('./persistent-goals')
+    const run = claimGoalRun(db, 'session', previous.id, previous.version)!
+    settleGoalRun(db, previous.id, run, 'paused', '之前的检查结果')
+    expect(completeStoppedGoal(db, 'session', previous.id, getOpenPersistentGoal(db, 'session')!.version)).toBe(true)
+    db.prepare("INSERT INTO sessions (id, title) VALUES ('other', 'other')").run()
+    createPersistentGoal(db, 'other', '其他会话的目标')
+    state.run.mockImplementation(async () => {})
+    const send = async () => {
+      const res = Object.assign(new EventEmitter(), { write: vi.fn(), end: vi.fn(), writableEnded: false })
+      const ctx: any = { state: {}, request: { body: { sessionId: 'session', messages: [{ role: 'user', content: '刚才的结果呢？' }] } }, req: new EventEmitter(), res, set: vi.fn() }
+      await handleAgentChat(ctx)
+      return state.run.mock.calls.at(-1)![1] as Array<{ content: string }>
+    }
+    const history = await send()
+    expect(history[0].content).toContain('最近结束的历史目标')
+    expect(history[0].content).toContain('不要自行恢复')
+    expect(history[0].content).toContain('之前的检查结果')
+    expect(history[0].content).not.toContain('其他会话的目标')
+    expect(history.at(-1)?.content).toBe('刚才的结果呢？')
+    createPersistentGoal(db, 'session', '新的目标')
+    const current = await send()
+    expect(current[0].content).toContain('新的目标')
+    expect(current[0].content).not.toContain('之前的桌面目标')
+  })
   it('passes through the regular handler, records events, and releases the session lock', async () => {
     const db = getDB(), goal = createPersistentGoal(db, 'session', '完成项目')
     state.run.mockImplementation(async (ctx: any) => {

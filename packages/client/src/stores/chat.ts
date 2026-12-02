@@ -3,6 +3,7 @@ import i18n from '@/i18n'
 import { ref, computed } from 'vue'
 import type { ChatSession, ChatMessage, ContentBlock, TextBlock, ChatFlowNode } from '@/types'
 import { reconcileAnswerText } from '@/utils/flow-reconcile'
+import { parseResponseTextItems } from '@/utils/response-items'
 import { extractSvgs, SVG_CODE_BLOCK_RE, SVG_BARE_RE } from '@/utils/svg-extract'
 import { useAppStore } from './app'
 import { useAccountStore } from './account'
@@ -332,6 +333,7 @@ export const useChatStore = defineStore('chat', () => {
               model: m.model || undefined,
               content: normalizeContent(m.content),
               flow,
+              responseItems: parseResponseTextItems(m.attachments),
               // 2026-08-26：从 attachments 还原 deliverySummary，AI 回复底部"本会话产物"刷新后不丢
               deliverySummary,
               // 2026-09-29：空回复（被中断/失败且无任何产出）刷新后只剩空白气泡 ⇒ 补回"中断"横幅
@@ -635,8 +637,8 @@ export const useChatStore = defineStore('chat', () => {
       || (Array.isArray(ds.changedFiles) && ds.changedFiles.length > 0)
       || !!ds.summary
     )
-    if (!flow.length && !message.stopReason && !hasDelivery && !message.isAborted) return base
-    const extra = { ...(hasDelivery ? { deliverySummary: ds } : {}), ...(message.stopReason ? { stopReason: message.stopReason } : {}), ...(message.isAborted ? { isAborted: true } : {}) }
+    if (!flow.length && !message.stopReason && !hasDelivery && !message.isAborted && !message.responseItems?.length) return base
+    const extra = { ...(hasDelivery ? { deliverySummary: ds } : {}), ...(message.stopReason ? { stopReason: message.stopReason } : {}), ...(message.isAborted ? { isAborted: true } : {}), ...(message.responseItems?.length ? { responseItems: message.responseItems } : {}) }
     if (base) return { attachments: base, flow: trimmed, ...extra }
     return { flow: trimmed, ...extra }
   }

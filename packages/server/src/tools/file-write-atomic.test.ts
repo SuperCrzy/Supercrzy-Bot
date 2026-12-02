@@ -11,10 +11,16 @@
  * commit: with a staged file the original survives untouched, without one it has
  * already been truncated.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync, mkdirSync, statSync } from 'node:fs'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync, mkdirSync, statSync, symlinkSync } from 'node:fs'
+import * as fsPromises from 'fs/promises'
 import { join } from 'node:path'
 import writeFile, { writeFileAtomic } from '../tools/file-write'
+
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>()
+  return { ...actual, open: vi.fn(actual.open) }
+})
 
 let dir: string
 
@@ -58,6 +64,72 @@ describe('file_write is all-or-nothing', () => {
     await writeFileAtomic(file, content)
     expect(readFileSync(file, 'utf8')).toBe(content)
     expect(leftovers()).toEqual([])
+  })
+
+  it('preserves existing executable permissions', async () => {
+    const file = join(dir, 'script.sh')
+    writeFileSync(file, '#!/bin/sh\necho old\n')
+    chmodSync(file, 0o755)
+    await writeFileAtomic(file, '#!/bin/sh\necho new\n')
+    expect(statSync(file).mode & 0o777).toBe(0o755)
+  })
+
+  it('does not replace or follow a symbolic link', async () => {
+    const target = join(dir, 'target.txt'), link = join(dir, 'link.txt')
+    writeFileSync(target, 'original')
+    symlinkSync(target, link)
+    await expect(writeFileAtomic(link, 'replacement')).rejects.toThrow('符号链接')
+    expect(lstatSync(link).isSymbolicLink()).toBe(true)
+    expect(readFileSync(target, 'utf8')).toBe('original')
+    expect(leftovers()).toEqual([])
+  })
+
+  it('removes the staged file if the final rename fails', async () => {
+    const target = join(dir, 'directory')
+    mkdirSync(target)
+    await expect(writeFileAtomic(target, 'replacement')).rejects.toBeTruthy()
+    expect(statSync(target).isDirectory()).toBe(true)
+    expect(leftovers()).toEqual([])
+  })
+
+  it('preserves the original and removes partial staging data after a write error', async () => {
+    const file = join(dir, 'important.txt')
+    writeFileSync(file, 'original content')
+    const originalOpen = (await vi.importActual<typeof import('fs/promises')>('fs/promises')).open
+    const spy = vi.mocked(fsPromises.open).mockImplementationOnce(async (...args) => {
+      const handle = await originalOpen(...args)
+      const actualWrite = handle.writeFile.bind(handle)
+      vi.spyOn(handle, 'writeFile').mockImplementation(async () => {
+        await actualWrite('partial replacement')
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+      })
+      return handle
+    })
+    try {
+      await expect(writeFileAtomic(file, 'complete replacement')).rejects.toThrow('disk full')
+      expect(readFileSync(file, 'utf8')).toBe('original content')
+      expect(leftovers()).toEqual([])
+    } finally { spy.mockReset(); spy.mockImplementation(originalOpen) }
+  })
+
+  it.each([true, false])('detects a conflicting %s destination while staging', async (existed) => {
+    const file = join(dir, 'concurrent.txt')
+    if (existed) writeFileSync(file, 'original content')
+    const originalOpen = (await vi.importActual<typeof import('fs/promises')>('fs/promises')).open
+    const spy = vi.mocked(fsPromises.open).mockImplementationOnce(async (...args) => {
+      const handle = await originalOpen(...args)
+      const sync = handle.sync.bind(handle)
+      vi.spyOn(handle, 'sync').mockImplementation(async () => {
+        await sync()
+        writeFileSync(file, 'changed by another editor')
+      })
+      return handle
+    })
+    try {
+      await expect(writeFileAtomic(file, 'agent replacement')).rejects.toThrow('发生变化')
+      expect(readFileSync(file, 'utf8')).toBe('changed by another editor')
+      expect(leftovers()).toEqual([])
+    } finally { spy.mockReset(); spy.mockImplementation(originalOpen) }
   })
 
   it('truncates cleanly when the new content is shorter', async () => {

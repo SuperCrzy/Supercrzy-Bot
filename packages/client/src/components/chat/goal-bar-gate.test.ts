@@ -1,16 +1,21 @@
 /**
  * Two things this locks down, both learned from 1.3.6.
  *
- * 1. The desktop goal bar is enabled by default after its live-model and isolated
- *    UI/backend checks. The flag can explicitly disable it when needed.
+ * 1. The experimental desktop goal bar requires explicit opt-in.
  *
  * 2. An API error keeps its code. The generic "action failed, try again" is what made
  *    a 401 indistinguishable from every other failure; the user was signed in and the
  *    screen said nothing useful. The server's code is the actionable part.
  */
 import { describe, it, expect } from 'vitest'
+import { isGoalFeatureEnabled } from '@/utils/goal-feature'
 
 describe('goal bar visibility', () => {
+  it('requires the explicit experimental feature flag', () => {
+    expect(isGoalFeatureEnabled(undefined)).toBe(false)
+    expect(isGoalFeatureEnabled('0')).toBe(false)
+    expect(isGoalFeatureEnabled('1')).toBe(true)
+  })
   const visible = (goalsEnabled: boolean, sessionId: string | null, isMobile: boolean) =>
     goalsEnabled && !!sessionId && !isMobile
 

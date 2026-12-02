@@ -48,9 +48,16 @@ it('completed turn keeps narration visible and collapses tools into one summary 
     expect(texts[2].textContent).toContain('全量回归已完成')
     const bars = Array.from(root.querySelectorAll('.process-collapse-bar'))
     expect(bars).toHaveLength(2)
+    expect(bars[0].tagName).toBe('BUTTON')
+    expect(bars[0].getAttribute('aria-expanded')).toBe('false')
     expect(bars[0].textContent).toContain('已完成')
     expect(bars[0].textContent).toContain('读取 1')
     expect(bars[1].textContent).toContain('执行 1')
+    ;(bars[0] as HTMLButtonElement).click(); await nextTick()
+    expect(bars[0].getAttribute('aria-expanded')).toBe('true')
+    expect(bars[1].getAttribute('aria-expanded')).toBe('false')
+    ;(bars[0] as HTMLButtonElement).click(); await nextTick()
+    expect(bars[0].getAttribute('aria-expanded')).toBe('false')
   } finally { app.unmount(); root.remove() }
 })
 

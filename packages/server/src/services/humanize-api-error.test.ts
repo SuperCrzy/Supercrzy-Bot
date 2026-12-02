@@ -63,6 +63,17 @@ describe('humanizeApiError 文案契约', () => {
     expect(text).toMatch(/余额不足|额度已用尽/)
     expect(text).toMatch(/充值|换一个可用额度/)
   })
+  it('does not claim a 429 billing failure was HTTP 402', () => {
+    const text = humanizeApiError(classifyApiError({ status: 429, message: 'insufficient balance' }))
+    expect(text).toMatch(/余额不足|额度已用尽/)
+    expect(text).not.toContain('HTTP 402')
+  })
+  it('does not include upstream account identifiers or secrets in user-facing details', () => {
+    const text = humanizeApiError(classifyApiError({ status: 429, message: 'API error 429: insufficient balance for org-synthetic with key sk-synthetic-secret' }))
+    expect(text).toContain('HTTP 429')
+    expect(text).not.toContain('org-synthetic')
+    expect(text).not.toContain('sk-synthetic-secret')
+  })
 })
 
 describe('A1 回归防线：错误提示不得走 content 通道', () => {

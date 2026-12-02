@@ -31,6 +31,7 @@ objective 用一句话写清最终状态（用户的语言），acceptance 写�
     required: ['objective'],
   },
   execute(args: any, ctx?: any) {
+    if (ctx?.goalProposalAvailable !== true) return '当前界面不支持显示持续目标，未创建目标；请直接在对话中继续。'
     const db = getDB()
     const sessionId = String(ctx?.sessionId || '')
     if (!sessionId) return '无法提出目标：当前没有会话上下文。'

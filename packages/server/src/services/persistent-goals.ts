@@ -45,6 +45,16 @@ export function getOpenPersistentGoal(db: Database.Database, sessionId: string):
   }
 }
 
+/** Most recent closed goal is historical context, not an active instruction. */
+export function getLatestClosedPersistentGoal(db: Database.Database, sessionId: string): PersistentGoal | undefined {
+  try {
+    return db.prepare("SELECT * FROM persistent_goals WHERE session_id = ? AND status IN ('completed', 'cancelled') ORDER BY updated_at DESC, rowid DESC LIMIT 1").get(sessionId) as PersistentGoal | undefined
+  } catch (error) {
+    if (error instanceof Error && (error as Error & { code?: string }).code === 'SQLITE_ERROR' && /no such table: (?:main\.)?persistent_goals\b/i.test(error.message)) return undefined
+    throw error
+  }
+}
+
 /** Edit only a stopped goal at the exact version the user reviewed. */
 export function updateStoppedGoal(db: Database.Database, sessionId: string, id: string, version: number, objective: string, acceptance: string): boolean {
   const text = objective.trim(), criteria = acceptance.trim()
@@ -71,6 +81,25 @@ export function listGoalEvents(db: Database.Database, sessionId: string, goalId:
     JOIN persistent_goals g ON g.id = e.goal_id WHERE g.session_id = ? AND g.id = ? AND e.sequence > ? ORDER BY e.sequence LIMIT 100`)
     .all(sessionId, goalId, after) as Array<{ sequence: number; run_id: string; event: string; payload: string; created_at: number }>
   return rows.map(row => ({ ...row, payload: JSON.parse(row.payload) }))
+}
+
+/** Recent execution attempts, scoped to the goal's session. A finished run is
+ * only a finished attempt; it does not mean the user marked the goal complete. */
+export function listGoalRuns(db: Database.Database, sessionId: string, goalId: string) {
+  const runs = db.prepare(`SELECT r.id, r.status, r.started_at, r.ended_at, r.result
+    FROM persistent_goal_runs r JOIN persistent_goals g ON g.id = r.goal_id
+    WHERE g.session_id = ? AND g.id = ? ORDER BY r.started_at DESC, r.rowid DESC LIMIT 20`).all(sessionId, goalId) as Array<{ id: string; status: string; started_at: number; ended_at: number | null; result: string | null }>
+  const progress = db.prepare(`SELECT payload, created_at FROM persistent_goal_events
+    WHERE goal_id = ? AND run_id = ? AND event = 'goal_turn' ORDER BY sequence LIMIT 20`)
+  const usage = db.prepare(`SELECT SUM(CASE WHEN json_valid(payload) THEN CASE WHEN json_type(payload, '$.totalTokens') IN ('integer', 'real') AND json_extract(payload, '$.totalTokens') > 0 THEN json_extract(payload, '$.totalTokens') END END) AS reported_tokens
+    FROM persistent_goal_events WHERE goal_id = ? AND run_id = ? AND event = 'usage'`)
+  return runs.map(run => ({ ...run, reported_tokens: (usage.get(goalId, run.id) as { reported_tokens: number | null }).reported_tokens, turns: (progress.all(goalId, run.id) as Array<{ payload: string; created_at: number }>).flatMap(row => {
+    try {
+      const value = JSON.parse(row.payload)
+      return Number.isSafeInteger(value.turn) && value.turn > 0 && typeof value.summary === 'string'
+        ? [{ turn: value.turn, summary: value.summary.slice(0, 2000), created_at: row.created_at }] : []
+    } catch { return [] }
+  }) }))
 }
 
 /** Only a stopped goal may be cancelled here; running goals need the coordinator. */
@@ -119,11 +148,14 @@ export function reconcileDeadGoalRuns(db: Database.Database, ownerIsAlive: (pid:
     try { alive = ownerIsAlive(run.owner_pid) } catch { /* unknown is not proof of death */ }
     if (alive) continue
     db.transaction(() => {
+      const reason = '执行进程已结束，请检查进度后再恢复。'
       const updated = db.prepare(`UPDATE persistent_goals SET status = 'interrupted', current_run_id = NULL,
-        last_result = '执行进程已结束，请检查进度后再恢复。', version = version + 1, updated_at = ?
-        WHERE id = ? AND current_run_id = ? AND status IN ('active', 'pausing')`).run(now, run.goal_id, run.id)
+        last_result = CASE WHEN trim(coalesce(last_result, '')) != ''
+          THEN ? || char(10) || char(10) || '此前保存的结果（可能来自之前的运行，请重新核实）：' || char(10) || substr(last_result, 1, 19000)
+          ELSE ? END, version = version + 1, updated_at = ?
+        WHERE id = ? AND current_run_id = ? AND status IN ('active', 'pausing')`).run(reason, reason, now, run.goal_id, run.id)
       if (updated.changes !== 1) return
-      db.prepare("UPDATE persistent_goal_runs SET status = 'interrupted', ended_at = ? WHERE id = ? AND status = 'running'").run(now, run.id)
+      db.prepare("UPDATE persistent_goal_runs SET status = 'interrupted', ended_at = ?, result = ? WHERE id = ? AND status = 'running'").run(now, reason, run.id)
       count++
     })()
   }

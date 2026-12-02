@@ -238,6 +238,8 @@ export interface ChatMessage {
   toolCalls?: ToolCallEvent[]
   /** 统一时序流：按事件到达顺序交错渲染（思考 → 工具 → 正文 → 下一轮） */
   flow?: ChatFlowNode[]
+  /** Additive response items; legacy messages may not have structured IDs. */
+  responseItems?: ResponseTextItem[]
   /** 匹配到的技能 */
   skills?: Array<{ name: string; name_en?: string }>
   /** Planner 执行计划 */
@@ -285,6 +287,16 @@ export interface ChatMessage {
 }
 
 /** 聊天时序流节点（agent 模式实时渲染用）——统一块模型：每节点带 id（事件精确归属/断点恢复基础，对齐主流实现 contentBlockId） */
+export interface ResponseTextItem {
+  runId: string
+  turnId: string
+  itemId: string
+  phase: 'commentary' | 'partial_answer' | 'final_answer' | 'unknown'
+  text: string
+  /** What followed the model response, not proof that the overall goal is complete. */
+  disposition?: 'tool_calls' | 'reply'
+}
+
 export type ChatFlowNode =
   | { id?: string; kind: 'thinking'; turn?: number; message: string; reasoning: string; completed: boolean }
   | { id?: string; kind: 'tool'; tool: ToolCallEvent }

@@ -12,17 +12,19 @@
       <div
         v-for="c in live"
         :key="c.id"
-        class="compare-col"
+        class="compare-col" :class="{ 'is-error': !!c.error }"
       >
         <div class="compare-col-head">
           <span class="compare-col-name">{{ c.label }}</span>
-          <span v-if="c.done" class="compare-col-badge ok">{{ $t('chat.compareDoneShort') }}</span>
+          <span v-if="c.error" class="compare-col-badge err">{{ $t('chat.compareFailed') }}</span>
+          <span v-else-if="c.done" class="compare-col-badge ok">{{ $t('chat.compareDoneShort') }}</span>
           <span v-else class="compare-col-badge typing">{{ $t('chat.compareTyping') }}</span>
         </div>
         <div class="compare-col-body live">
           <span class="live-text">{{ c.text }}</span>
           <span v-if="!c.done" class="live-cursor"></span>
         </div>
+        <div v-if="c.error" class="compare-col-body is-error">{{ c.error }}</div>
       </div>
     </div>
 
@@ -36,12 +38,10 @@
       >
         <div class="compare-col-head">
           <span class="compare-col-name">{{ r.label }}</span>
-          <span v-if="r.error" class="compare-col-badge err">error</span>
+          <span v-if="r.error" class="compare-col-badge err">{{ $t('chat.compareFailed') }}</span>
         </div>
         <div v-if="r.content" class="compare-col-body" v-html="renderMd(r.content)"></div>
-        <div v-else class="compare-col-body is-error">
-          {{ r.error || $t('chat.compareEmpty') }}
-        </div>
+        <div v-if="r.error || !r.content" class="compare-col-body is-error">{{ r.error || $t('chat.compareEmpty') }}</div>
       </div>
     </div>
   </div>
@@ -57,7 +57,7 @@ const props = defineProps<{
     recommendation?: string
     recommendationModel?: string
   }
-  live?: Array<{ id: string; label: string; text: string; done: boolean }>
+  live?: Array<{ id: string; label: string; text: string; done: boolean; error?: string }>
   liveReco?: string
   liveFinished?: boolean
 }>()

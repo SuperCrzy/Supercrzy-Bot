@@ -10,7 +10,7 @@ vi.mock('../services/account-store', () => ({ isSignedIn: () => state.signedIn, 
 vi.mock('../services/ai-browser', () => ({ closeBrowserForSession: vi.fn() }))
 import { initDatabase, getDB } from '../services/database'
 import { persistentGoalsRouter } from './persistent-goals'
-import { claimGoalRun, createPersistentGoal } from '../services/persistent-goals'
+import { appendGoalEvent, claimGoalRun, createPersistentGoal, settleGoalRun } from '../services/persistent-goals'
 const app = new Koa(); app.use(bodyParser()); app.use(persistentGoalsRouter.routes())
 
 beforeEach(() => {
@@ -22,6 +22,25 @@ beforeEach(() => {
 afterEach(() => { getDB().close(); delete process.env.DB_PATH; vi.resetAllMocks() })
 
 describe('goal execution API', () => {
+  it('lists recent runs with their result only within the matching session', async () => {
+    const db = getDB(), goal = createPersistentGoal(db, 's', '目标')
+    const run = claimGoalRun(db, 's', goal.id, goal.version)!
+    appendGoalEvent(db, goal.id, run, 'goal_turn', { turn: 1, summary: '已查阅项目' })
+    appendGoalEvent(db, goal.id, run, 'usage', { totalTokens: 120 })
+    appendGoalEvent(db, goal.id, run, 'usage', { totalTokens: 80 })
+    settleGoalRun(db, goal.id, run, 'paused', '已检查资料')
+    const response = await request(app.callback()).get(`/api/sessions/s/goal/${goal.id}/runs`)
+    expect(response.status).toBe(200)
+    expect(response.headers['cache-control']).toBe('no-store')
+    expect(response.body.runs).toMatchObject([{ id: run, status: 'finished', result: '已检查资料', reported_tokens: 200, turns: [{ turn: 1, summary: '已查阅项目' }] }])
+    expect((await request(app.callback()).get(`/api/sessions/other/goal/${goal.id}/runs`)).status).toBe(404)
+  })
+  it('does not invent token usage when no provider usage is available', async () => {
+    const db = getDB(), goal = createPersistentGoal(db, 's', '目标')
+    claimGoalRun(db, 's', goal.id, goal.version)
+    const response = await request(app.callback()).get(`/api/sessions/s/goal/${goal.id}/runs`)
+    expect(response.body.runs[0].reported_tokens).toBeNull()
+  })
   it('edits stopped goals with version checks, preserving progress and blocking running edits', async () => {
     const db = getDB(), goal = createPersistentGoal(db, 's', '旧目标', '旧验收')
     const path = `/api/sessions/s/goal/${goal.id}/edit`
@@ -76,6 +95,14 @@ describe('goal execution API', () => {
     await vi.waitFor(() => expect(getDB().prepare('SELECT status FROM persistent_goals WHERE id = ?').get(goal.id)).toEqual({ status: 'paused' }))
     const events = await request(app.callback()).get(`/api/sessions/s/goal/${goal.id}/events`)
     expect(events.body.events.map((e: any) => e.event)).toContain('content')
+  })
+  it('rejects an invalid turn limit without starting the goal', async () => {
+    const goal = createPersistentGoal(getDB(), 's', 'goal')
+    const url = `/api/sessions/s/goal/${goal.id}/start`
+    for (const maxGoalTurns of [0, 11, 2.5, '5']) {
+      expect((await request(app.callback()).post(url).send({ version: goal.version, maxGoalTurns })).status).toBe(400)
+    }
+    expect(state.run).not.toHaveBeenCalled()
   })
   it('requires sign-in and explicit review before restarting an interrupted goal', async () => {
     const created = await request(app.callback()).post('/api/sessions/s/goal').send({ objective: 'goal' })

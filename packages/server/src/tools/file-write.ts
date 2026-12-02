@@ -2,7 +2,8 @@
  * file_write — 由注册表管理（P1-03，2026-09-18 从 services/tools.ts 迁出）
  * 定义与执行器一体：加工具 = 加一个文件，不再双写。
  */
-import { open, rename, rm } from 'fs/promises'
+import { lstat, open, rename, rm } from 'fs/promises'
+import type { BigIntStats } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { ToolDef } from './types'
 import { readFile } from 'fs/promises'
@@ -11,7 +12,7 @@ import { resolvePath, diffLines } from './shared'
 import { registerArtifact } from './write-artifact'
 
 /**
- * Write a file so that a crash leaves either the old content or the new one.
+ * Stage a complete file before atomically replacing the destination.
  *
  * A plain writeFile truncates first and then writes the new bytes, so a crash or a
  * kill mid-write leaves a partially written file — the original is already gone. The
@@ -19,25 +20,47 @@ import { registerArtifact } from './write-artifact'
  * over the target. rename(2) within a filesystem is atomic, so readers see one
  * version or the other, never a half-written file.
  *
- * fsync matters: without it the rename can be durable while the data is not, which
- * on a power loss yields an empty file with the right name.
+ * The staged file is synced before rename. We do not sync the parent directory,
+ * so this does not guarantee the rename survives a power loss. Replacing a file
+ * also does not preserve ownership, ACLs, extended attributes or hard links.
  */
 export async function writeFileAtomic(path: string, data: string): Promise<void> {
-  const staged = `${path}.${randomUUID().slice(0, 8)}.tmp`
-  const handle = await open(staged, 'w', 0o600)
+  let original: BigIntStats | undefined
   try {
-    await handle.writeFile(data, 'utf-8')
-    await handle.sync()
-  } finally {
-    await handle.close()
-  }
-  try {
-    await rename(staged, path)
+    const existing = await lstat(path, { bigint: true })
+    // Renaming over a symbolic link would silently replace the link itself.
+    // Refuse it instead of changing what the user's path points to.
+    if (existing.isSymbolicLink()) throw new Error('目标是符号链接，请使用其实际文件路径。')
+    original = existing
   } catch (error) {
-    // A stray temp file would be litter, and on a failed rename the original is
-    // still intact — drop the staged copy and report the real error.
-    await rm(staged, { force: true }).catch(() => {})
-    throw error
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  const staged = `${path}.${randomUUID()}.tmp`
+  let created = false
+  try {
+    const handle = await open(staged, 'wx', 0o600)
+    created = true
+    try {
+      await handle.writeFile(data, 'utf-8')
+      if (original) await handle.chmod(Number(original.mode & 0o777n))
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    // Detect edits, replacements, deletion or creation while staging. This is
+    // a best-effort check; another process can still race between lstat and rename.
+    let current: BigIntStats | undefined
+    try { current = await lstat(path, { bigint: true }) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    if ((!original && current) || (original && !current) || (original && current && (
+      original.dev !== current.dev || original.ino !== current.ino || original.size !== current.size ||
+      original.mtimeNs !== current.mtimeNs || original.ctimeNs !== current.ctimeNs
+    ))) throw new Error('文件在写入期间发生变化，请重新读取后再操作。')
+    await rename(staged, path)
+  } finally {
+    // Includes write, chmod, sync, close and rename failures. Never remove a
+    // pre-existing file if exclusive creation itself failed.
+    if (created) await rm(staged, { force: true }).catch(() => {})
   }
 }
 
@@ -78,8 +101,8 @@ const tool: ToolDef = {
       const totalLines = toWriteStr.split('\n').length
       const { added: addedFinal, deleted } = diffLines(oldContent, toWriteStr)
       if (ctx?.shouldStop?.()) return '❌ 已请求停止，文件未写入。'
-      // One write removes the deliberate delays that previously left the file
-      // truncated between chunks. This does not make a disk write crash-atomic.
+      // Stage before replacing the destination so an interrupted write does not
+      // truncate the existing file.
       await writeFileAtomic(path, toWriteStr)
       // Report actual completion; display failures cannot undo a successful write.
       try {

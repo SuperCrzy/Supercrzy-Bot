@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
 import { makeGoalAgentRunner } from './goal-agent-adapter'
 import type { PersistentGoal } from './persistent-goals'
 
@@ -6,6 +7,44 @@ const goal: PersistentGoal = { id: 'g', session_id: 's', objective: 'goal', acce
 const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 
 describe('goal agent adapter', () => {
+  it('keeps an actionable model billing error in the interrupted goal result', async () => {
+    const runner = makeGoalAgentRunner({ ownerIsCurrent: () => true, requestStop: vi.fn(), makeMessages: async () => [], handler: async ctx => {
+      ctx.res.write(frame('error', { reason: 'billing', message: 'HTTP 402' }))
+      ctx.res.write(frame('checkpoint_available', {}))
+      ctx.res.write(frame('done', { finished: false }))
+    } })
+    const result = await runner({ goal, runId: 'r', signal: new AbortController().signal, emit: vi.fn() })
+    expect(result.outcome).toBe('interrupted')
+    expect(result.summary).toContain('余额或额度不足')
+    expect(result.summary).toContain('切换到有可用额度的模型')
+  })
+  it('uses the private readback digest without persisting it in events', async () => {
+    const emit = vi.fn(), content = 'abcdef'.repeat(200), hash = createHash('sha256').update(content).digest('hex')
+    const runner = makeGoalAgentRunner({ ownerIsCurrent: () => true, requestStop: vi.fn(), makeMessages: async () => [], handler: async ctx => {
+      ctx.res.write(frame('tool_call', { id: 'w', name: 'file_write', arguments: JSON.stringify({ path: 'a', content }) }))
+      ctx.res.write(frame('tool_result', { tool_call_id: 'w', content: '✅ ok' }))
+      ctx.res.write(frame('tool_call', { id: 'r', name: 'file_read', arguments: '{"path":"a","maxLength":2000}' }))
+      ctx.res.write(frame('tool_result', { tool_call_id: 'r', content: content.slice(0, 500), readbackHash: hash }))
+      ctx.res.write(frame('content', { content: '已验证。\n<goal_report>{"action":"continue","evidence_call_ids":["r"]}</goal_report>' }))
+      ctx.res.write(frame('done', { finished: true }))
+    } })
+    const result = await runner({ goal, runId: 'r', signal: new AbortController().signal, emit })
+    expect(result.progressFingerprint).toMatch(/^[a-f0-9]{64}$/)
+    expect(emit.mock.calls.find(([name, payload]) => name === 'tool_result' && payload.tool_call_id === 'r')?.[1]).not.toHaveProperty('readbackHash')
+  })
+  it('accepts a verified write only if the read starts after the write result', async () => {
+    const run = async (parallel: boolean) => makeGoalAgentRunner({ ownerIsCurrent: () => true, requestStop: vi.fn(), makeMessages: async () => [], handler: async ctx => {
+      ctx.res.write(frame('tool_call', { id: 'w', name: 'file_write', arguments: '{"path":"a.txt","content":"hello"}' }))
+      if (parallel) ctx.res.write(frame('tool_call', { id: 'r', name: 'file_read', arguments: '{"path":"a.txt"}' }))
+      ctx.res.write(frame('tool_result', { tool_call_id: 'w', content: '✅ 写入成功' }))
+      if (!parallel) ctx.res.write(frame('tool_call', { id: 'r', name: 'file_read', arguments: '{"path":"a.txt"}' }))
+      ctx.res.write(frame('tool_result', { tool_call_id: 'r', content: 'hello' }))
+      ctx.res.write(frame('content', { content: '已验证。\n<goal_report>{"action":"continue","evidence_call_ids":["r"]}</goal_report>' }))
+      ctx.res.write(frame('done', { finished: true }))
+    } })({ goal, runId: 'r', signal: new AbortController().signal, emit: vi.fn() })
+    expect((await run(false)).progressFingerprint).toMatch(/^[a-f0-9]{64}$/)
+    expect((await run(true)).progressFingerprint).toBeUndefined()
+  })
   it('requests stop on account change during a silent run and stays interrupted if the account switches back', async () => {
     let current = true, notify!: () => void, finish!: () => void
     const stop = vi.fn(), unsubscribe = vi.fn()
@@ -123,5 +162,17 @@ describe('goal agent adapter', () => {
     expect((await runner({ goal, runId: 'r', signal: new AbortController().signal, emit: vi.fn() })).outcome).toBe('interrupted')
     expect((await runner({ goal, runId: 'r', signal: new AbortController().signal, emit: () => { throw new Error('db full') } })).outcome).toBe('interrupted')
     expect(stop).toHaveBeenCalledWith('s')
+  })
+  it('retains labelled partial output after a missing terminal event without exposing control markers', async () => {
+    const runner = makeGoalAgentRunner({ ownerIsCurrent: () => true, requestStop: vi.fn(), makeMessages: async () => [], handler: async ctx => {
+      ctx.res.write(frame('config', {}))
+      ctx.res.write(frame('content_chunk', { text: '已经检查配置。' }))
+      ctx.res.write(frame('content_chunk', { text: '<goal_report>{"action":"continue"}' }))
+    } })
+    const result = await runner({ goal, runId: 'r', signal: new AbortController().signal, emit: vi.fn() })
+    expect(result.outcome).toBe('interrupted')
+    expect(result.summary).toContain('已收到的未完成内容：\n已经检查配置。')
+    expect(result.summary).not.toContain('<goal_report>')
+    expect(result.progressFingerprint).toBeUndefined()
   })
 })
