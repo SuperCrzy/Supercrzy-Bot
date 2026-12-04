@@ -57,6 +57,9 @@ sessionRouter.get('/:id', (ctx: Context) => {
       try {
         msg.attachments = JSON.parse(msg.attachments)
       } catch {
+        // Preserve the rendering fallback, but let backup callers distinguish
+        // corrupt metadata from a genuinely empty attachment list.
+        msg.attachmentsCorrupt = true
         msg.attachments = []
       }
     } else {

@@ -11,7 +11,7 @@
  *   messages      → key = `${sessionId}`   (whole message array per session —
  *                                            one item, not per-message, keeps
  *                                            ordering atomic under LWW)
- *   artifacts     → key = artifactId       (metadata only; file bytes stay local)
+ *   artifacts     → key = sessionId        (whole metadata list; file bytes stay local)
  */
 
 export interface SyncedSession {
@@ -61,11 +61,20 @@ export async function fetchLocalSession(sessionId: string): Promise<SyncedSessio
   if (res.status === 404) return null
   if (!res.ok) throw new Error(`session_read_failed:${res.status}`)
   const raw = (await res.json()) as SyncedSession & { created_at?: string; updated_at?: string }
+  const validText = (value: unknown, max: number) => typeof value === 'string' && value.length > 0 && value.length <= max
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.id !== sessionId || !validText(raw.id, 200) || !validText(raw.title, 1000) || !validText(raw.model, 200) || !validText(raw.createdAt ?? raw.created_at, 64) || !validText(raw.updatedAt ?? raw.updated_at, 64) || !Array.isArray(raw.messages) || raw.messages.length > 10_000) throw new Error('invalid_session_response')
+  const seen = new Set<string>()
+  for (const message of raw.messages) {
+    const row = message as typeof message & { created_at?: string; attachmentsCorrupt?: boolean }
+    if (row?.attachmentsCorrupt) throw new Error('corrupt_session_attachments')
+    if (!row || typeof row !== 'object' || !validText(row.id, 200) || seen.has(row.id) || !['user', 'assistant', 'system'].includes(row.role) || typeof row.content !== 'string' || row.content.length > 1_000_000 || !validText(row.createdAt ?? row.created_at, 64) || (row.attachments != null && (typeof row.attachments !== 'object' || JSON.stringify(row.attachments).length > 1_000_000))) throw new Error('invalid_session_response')
+    seen.add(row.id)
+  }
   const session: SyncedSession = {
     ...raw,
     createdAt: raw.createdAt ?? raw.created_at ?? '',
     updatedAt: raw.updatedAt ?? raw.updated_at ?? '',
-    messages: (raw.messages ?? []).map((message) => {
+    messages: raw.messages.map((message) => {
       const row = message as typeof message & { created_at?: string }
       return { ...row, createdAt: row.createdAt ?? row.created_at ?? '' }
     }),
@@ -75,6 +84,11 @@ export async function fetchLocalSession(sessionId: string): Promise<SyncedSessio
   const body = (await artRes.json()) as { artifacts?: unknown } | unknown[] | null
   const artifacts = Array.isArray(body) ? body : body?.artifacts
   if (!Array.isArray(artifacts)) throw new Error('invalid_artifacts_response')
+  const artifactIds = new Set<string>()
+  for (const artifact of artifacts) {
+    if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact) || !validText(artifact.id, 200) || !validText(artifact.name, 1000) || artifactIds.has(artifact.id)) throw new Error('invalid_artifacts_response')
+    artifactIds.add(artifact.id)
+  }
   session.artifacts = artifacts as SyncedSession['artifacts']
   return session
 }
@@ -238,6 +252,10 @@ export async function pullChanges(
     messageSets: Object.create(null) as Record<string, SyncedSession['messages']>,
     artifactSets: Object.create(null) as Record<string, Array<{ id: string; name: string }>>,
   }
+  // A key may change again between page reads. Reduce in version order so a
+  // later update or tombstone supersedes an item seen on an earlier page.
+  const conversations = new Map<string, Record<string, unknown> & { id: string; title: string }>()
+  const tombstones = new Map<string, { scope: string; key: string; version: number }>()
   let cursor = sinceVersion
   let hasMore = true
   while (hasMore) {
@@ -262,20 +280,27 @@ export async function pullChanges(
       if (!item || typeof item.scope !== 'string' || typeof item.key !== 'string' || !item.key || typeof item.blob !== 'string' || typeof item.deleted !== 'boolean' || !Number.isSafeInteger(item.version) || item.version <= lastVersion) throw new Error('Invalid sync page')
       lastVersion = item.version
     }
+    // The server reads items and latestVersion in one transaction. A returned
+    // item newer than that snapshot is inconsistent, so do not advance past it.
+    if (body.items.length > 0 && lastVersion > body.latestVersion) throw new Error('Invalid sync page')
     const nextCursor = body.nextCursor ?? lastVersion
     if (!Number.isSafeInteger(nextCursor) || nextCursor !== lastVersion) throw new Error('Invalid sync cursor')
     hasMore = body.hasMore ?? (body.items.length === 1000 && body.latestVersion > nextCursor)
     if (nextCursor < cursor || (hasMore && nextCursor <= cursor)) throw new Error('Invalid sync cursor')
     for (const item of body.items) {
       if (item.deleted) {
-        out.deletedItems.push({ scope: item.scope, key: item.key, version: item.version })
+        tombstones.set(JSON.stringify([item.scope, item.key]), { scope: item.scope, key: item.key, version: item.version })
+        if (item.scope === 'conversations') conversations.delete(item.key)
+        else if (item.scope === 'messages') delete out.messageSets[item.key]
+        else if (item.scope === 'artifacts') delete out.artifactSets[item.key]
         continue
       }
+      tombstones.delete(JSON.stringify([item.scope, item.key]))
       try {
         if (item.scope === 'conversations') {
           const d = await crypto_.decryptBlob<Record<string, unknown> & { title: string }>(dek, item.blob)
           if (!d || typeof d !== 'object' || Array.isArray(d) || typeof d.title !== 'string' || !d.title) throw new Error('invalid_sync_item')
-          out.conversations.push({ ...d, id: item.key })
+          conversations.set(item.key, { ...d, id: item.key })
         } else if (item.scope === 'messages') {
           const d = await crypto_.decryptBlob<{ messages: SyncedSession['messages'] }>(dek, item.blob)
           if (!d || !Array.isArray(d.messages) || d.messages.length > 10_000 || d.messages.some((m) => !m || typeof m !== 'object' || typeof m.id !== 'string' || !m.id || !['user', 'assistant', 'system'].includes(m.role) || typeof m.content !== 'string' || typeof m.createdAt !== 'string' || !m.createdAt)) throw new Error('invalid_sync_item')
@@ -294,6 +319,8 @@ export async function pullChanges(
   }
   // A caller must retry the entire pull if any encrypted item failed: advancing
   // a durable cursor past it would silently discard that item.
+  out.conversations = [...conversations.values()]
+  out.deletedItems = [...tombstones.values()]
   out.latestVersion = out.decryptFailures ? sinceVersion : cursor
   return out
 }

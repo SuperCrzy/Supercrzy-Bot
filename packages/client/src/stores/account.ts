@@ -180,7 +180,7 @@ export const useAccountStore = defineStore('account', () => {
   }
 
   /** Push all local sessions (manual trigger or post-unlock bootstrap). */
-  async function syncNow(): Promise<{ sessions: number; items: number; failures: string[] }> {
+  async function syncNow(): Promise<{ sessions: number; items: number; failures: string[]; statusUnavailable?: boolean }> {
     const dek = unlockedDek.value
     const owner = accountId.value
     const epoch = accountEpoch
@@ -193,12 +193,25 @@ export const useAccountStore = defineStore('account', () => {
       if (accountEpoch !== epoch) throw new Error('account_changed')
       const r = await pushAllSessions(dek, { encryptBlob, decryptBlob }, owner)
       if (accountEpoch !== epoch) throw new Error('account_changed')
-      const status = await fetch('/api/auth-sync/status', { headers: { 'X-Supercrzy-Account': owner } })
-      if (status.ok) {
-        const body = (await status.json()) as { latestVersion?: number }
-        if (accountEpoch === epoch) lastSyncVersion.value = body.latestVersion ?? 0
+      let statusUnavailable = false
+      try {
+        const status = await fetch('/api/auth-sync/status', { headers: { 'X-Supercrzy-Account': owner }, signal: AbortSignal.timeout(10_000) })
+        if (accountEpoch !== epoch) throw new Error('account_changed')
+        if (status.status === 401) throw new Error('not_signed_in')
+        if (status.status === 409) throw new Error('account_changed')
+        if (!status.ok) statusUnavailable = true
+        else {
+          const body = (await status.json()) as { latestVersion?: number }
+          if (accountEpoch !== epoch) throw new Error('account_changed')
+          if (!Number.isSafeInteger(body.latestVersion) || (body.latestVersion as number) < 0) statusUnavailable = true
+          else lastSyncVersion.value = body.latestVersion as number
+        }
+      } catch (error) {
+        if (accountEpoch !== epoch) throw new Error('account_changed')
+        if (error instanceof Error && (error.message === 'account_changed' || error.message === 'not_signed_in')) throw error
+        statusUnavailable = true
       }
-      return r
+      return statusUnavailable ? { ...r, statusUnavailable: true } : r
     } finally {
       syncing.value = false
     }

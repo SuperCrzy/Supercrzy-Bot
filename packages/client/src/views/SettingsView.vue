@@ -626,7 +626,7 @@ import { PERMISSION_TIERS, TIER_I18N, isPermissionTier, DEFAULT_PERMISSION_TIER 
 import { useReasoningDisplay } from '@/utils/reasoning-display'
 import { useAppStore } from '@/stores/app'
 import { useAccountStore } from '@/stores/account'
-import { syncErrorMessageKey } from '@/services/sync-error-message'
+import { syncBatchHasInvalidLocalData, syncErrorMessageKey } from '@/services/sync-error-message'
 import { getModelSelectOptions } from '@/data/models'
 import ProfileAvatar from '@/components/ui/ProfileAvatar.vue'
 import SvgIcon from '@/components/ui/SvgIcon.vue'
@@ -934,9 +934,11 @@ async function e2eSyncNow(): Promise<void> {
   try {
     const r = await accountStore.syncNow()
     e2eSyncMsg.value = t('settings.e2eSyncOk', { sessions: r.sessions - r.failures.length, items: r.items })
+    if (r.statusUnavailable) nMessage.warning(t('settings.e2eStatusUnavailable'))
     if (r.failures.some((failure) => failure.endsWith(': sync_conflict'))) nMessage.warning(t('settings.e2eConflictHint'))
     if (r.failures.some((failure) => failure.endsWith(': item_too_large'))) nMessage.warning(t('settings.e2eSizeHint'))
     if (r.failures.some((failure) => failure.includes(': artifacts_read_failed:') || failure.endsWith(': invalid_artifacts_response'))) nMessage.warning(t('settings.e2eArtifactsReadHint'))
+    if (syncBatchHasInvalidLocalData(r.failures)) nMessage.warning(t('settings.e2eLocalDataInvalid'))
     if (r.failures.length) nMessage.warning(r.failures.join('; '))
   } catch (e) {
     nMessage.error(t(syncErrorMessageKey(e)))

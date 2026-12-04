@@ -219,6 +219,38 @@ describe('session-sync', () => {
     void listLocalSessions
     void decryptBlob
   })
+  it.each([
+    ['missing messages', { ...sessionFixture, messages: undefined }],
+    ['wrong session', { ...sessionFixture, id: 'another-session' }],
+    ['malformed message', { ...sessionFixture, messages: [{ id: 'm1', role: 'user', createdAt: 'now' }] }],
+    ['duplicate message', { ...sessionFixture, messages: [sessionFixture.messages[0], sessionFixture.messages[0]] }],
+    ['invalid attachment metadata', { ...sessionFixture, messages: [{ ...sessionFixture.messages[0], attachments: 'invalid' }] }],
+  ])('does not upload a malformed local session: %s', async (_label, session) => {
+    const originalFetch = vi.mocked(fetch)
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/sessions/sess-1') return new Response(JSON.stringify(session))
+      return originalFetch(input, init)
+    }))
+    const encryptBlob = vi.fn(async () => 'encrypted')
+    await expect(pushSession('sess-1', {} as CryptoKey, { encryptBlob })).rejects.toThrow('invalid_session_response')
+    expect(encryptBlob).not.toHaveBeenCalled()
+    expect(pushLog).toHaveLength(0)
+  })
+  it('identifies corrupt attachment metadata and does not upload it', async () => {
+    const originalFetch = vi.mocked(fetch)
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/sessions/sess-1'
+      ? new Response(JSON.stringify({ ...sessionFixture, messages: [{ ...sessionFixture.messages[0], attachments: [], attachmentsCorrupt: true }] }))
+      : originalFetch(input, init)))
+    const encryptBlob = vi.fn(async () => 'encrypted')
+    await expect(pushSession('sess-1', {} as CryptoKey, { encryptBlob })).rejects.toThrow('corrupt_session_attachments')
+    expect(encryptBlob).not.toHaveBeenCalled()
+    expect(pushLog).toHaveLength(0)
+  })
+  it('still accepts an explicitly empty message list', async () => {
+    const originalFetch = vi.mocked(fetch)
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/sessions/sess-1' ? new Response(JSON.stringify({ ...sessionFixture, messages: [] })) : originalFetch(input, init)))
+    expect((await fetchLocalSession('sess-1'))?.messages).toEqual([])
+  })
 
   it('normalizes timestamps from the real snake_case session API', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -252,6 +284,22 @@ describe('session-sync', () => {
       return originalFetch(input, init)
     }))
     await expect(fetchLocalSession('sess-1')).rejects.toThrow('invalid_artifacts_response')
+  })
+  it.each([
+    ['missing id', [{ name: 'document' }]],
+    ['missing name', [{ id: 'artifact' }]],
+    ['duplicate id', [{ id: 'artifact', name: 'one' }, { id: 'artifact', name: 'two' }]],
+    ['null row', [null]],
+  ])('preserves existing cloud backup when artifact data is invalid: %s', async (_label, artifacts) => {
+    const { unlocked } = await createEnvelope('correct horse battery staple')
+    await pushSession('sess-1', unlocked.dek, { encryptBlob })
+    const cloudBefore = store.get('artifacts:sess-1')
+    const originalFetch = vi.mocked(fetch)
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/sessions/sess-1/artifacts'
+      ? new Response(JSON.stringify({ artifacts })) : originalFetch(input, init)))
+    await expect(pushSession('sess-1', unlocked.dek, { encryptBlob })).rejects.toThrow('invalid_artifacts_response')
+    expect(pushLog).toHaveLength(1)
+    expect(store.get('artifacts:sess-1')).toEqual(cloudBefore)
   })
 
   it('includes archived sessions and encrypts their archived state', async () => {
@@ -290,6 +338,51 @@ describe('session-sync', () => {
     expect(out.decryptFailures).toBe(1)
     expect(out.latestVersion).toBe(5)
   })
+  it('does not restore a session deleted during paginated pull', async () => {
+    const imports: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/sessions/import') { imports.push(String(init?.body)); return new Response('{"result":"created"}', { status: 201 }) }
+      const cursor = JSON.parse(String(init?.body)).sinceVersion as number
+      return new Response(JSON.stringify(cursor === 0
+        ? { items: [{ scope: 'conversations', key: 'one', blob: 'conv', deleted: false, version: 1 }, { scope: 'messages', key: 'one', blob: 'msgs', deleted: false, version: 2 }], latestVersion: 3, nextCursor: 2, hasMore: true }
+        : { items: [{ scope: 'conversations', key: 'one', blob: '', deleted: true, version: 4 }], latestVersion: 4, nextCursor: 4, hasMore: false }))
+    }) as unknown as typeof fetch)
+    const crypto = { decryptBlob: async (_: CryptoKey, blob: string) => (blob === 'conv' ? { title: 'One' } : { messages: [] }) as never }
+    expect(await importNewSessions({} as CryptoKey, crypto, 'owner')).toEqual({ imported: 0, skipped: 0, failures: [] })
+    expect(imports).toEqual([])
+  })
+  it('keeps only the latest version of a conversation seen across pages', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const cursor = JSON.parse(String(init?.body)).sinceVersion as number
+      return new Response(JSON.stringify(cursor === 0
+        ? { items: [{ scope: 'conversations', key: 'one', blob: 'old', deleted: false, version: 1 }], latestVersion: 2, nextCursor: 1, hasMore: true }
+        : { items: [{ scope: 'conversations', key: 'one', blob: 'new', deleted: false, version: 3 }], latestVersion: 3, nextCursor: 3, hasMore: false }))
+    }) as unknown as typeof fetch)
+    const result = await pullChanges({} as CryptoKey, { decryptBlob: async (_: CryptoKey, blob: string) => ({ title: blob }) as never })
+    expect(result.conversations).toEqual([{ id: 'one', title: 'new' }])
+  })
+  it('removes an earlier message set when its later tombstone arrives', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const cursor = JSON.parse(String(init?.body)).sinceVersion as number
+      return new Response(JSON.stringify(cursor === 0
+        ? { items: [{ scope: 'messages', key: 'one', blob: 'data', deleted: false, version: 1 }], latestVersion: 2, nextCursor: 1, hasMore: true }
+        : { items: [{ scope: 'messages', key: 'one', blob: '', deleted: true, version: 3 }], latestVersion: 3, nextCursor: 3, hasMore: false }))
+    }) as unknown as typeof fetch)
+    const result = await pullChanges({} as CryptoKey, { decryptBlob: async () => ({ messages: [] }) as never })
+    expect(Object.hasOwn(result.messageSets, 'one')).toBe(false)
+    expect(result.deletedItems).toEqual([{ scope: 'messages', key: 'one', version: 3 }])
+  })
+  it('does not retain an obsolete tombstone after a newer recreation', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const cursor = JSON.parse(String(init?.body)).sinceVersion as number
+      return new Response(JSON.stringify(cursor === 0
+        ? { items: [{ scope: 'conversations', key: 'one', blob: '', deleted: true, version: 1 }], latestVersion: 2, nextCursor: 1, hasMore: true }
+        : { items: [{ scope: 'conversations', key: 'one', blob: 'new', deleted: false, version: 3 }], latestVersion: 3, nextCursor: 3, hasMore: false }))
+    }) as unknown as typeof fetch)
+    const result = await pullChanges({} as CryptoKey, { decryptBlob: async () => ({ title: 'Restored' }) as never })
+    expect(result.conversations).toEqual([{ id: 'one', title: 'Restored' }])
+    expect(result.deletedItems).toEqual([])
+  })
   it('does not advance or import when decrypted messages have an invalid shape', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
       items: [{ scope: 'messages', key: 'one', blob: 'ciphertext', deleted: false, version: 8 }],
@@ -307,6 +400,15 @@ describe('session-sync', () => {
       latestVersion: 10, nextCursor: 10, hasMore: false,
     }))) as unknown as typeof fetch)
     await expect(pullChanges({} as CryptoKey, { decryptBlob: async () => ({ messages: [] }) as never })).rejects.toThrow('Invalid sync cursor')
+  })
+  it('rejects an item newer than the server snapshot version', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      items: [{ scope: 'messages', key: 'one', blob: 'ciphertext', deleted: false, version: 8 }],
+      latestVersion: 7, nextCursor: 8, hasMore: false,
+    }))) as unknown as typeof fetch)
+    const decryptBlob = vi.fn(async () => ({ messages: [] }) as never)
+    await expect(pullChanges({} as CryptoKey, { decryptBlob }, 5)).rejects.toThrow('Invalid sync page')
+    expect(decryptBlob).not.toHaveBeenCalled()
   })
   it('keeps special session IDs as ordinary keys', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
