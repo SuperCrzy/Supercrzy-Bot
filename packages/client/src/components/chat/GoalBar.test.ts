@@ -20,6 +20,48 @@ function mount(session: Ref<string>) {
   return root
 }
 
+describe('goal removal', () => {
+  function stubGoalFetch(posted: string[]) {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') { posted.push(url); return Response.json({ ok: true }) }
+      if (url.endsWith('/pending')) return Response.json({ questions: [], confirmations: [] })
+      if (url.endsWith('/runs')) return Response.json({ runs: [] })
+      if (url.includes('/events?')) return Response.json({ events: [] })
+      return Response.json({ goal: goal('a') })
+    }))
+  }
+
+  it('sends nothing when the user declines the delete confirmation', async () => {
+    const posted: string[] = []
+    stubGoalFetch(posted)
+    const confirm = vi.fn(() => false)
+    vi.stubGlobal('confirm', confirm)
+    const root = mount(ref('a'))
+    await vi.waitFor(() => expect(root.querySelector('.goal-summary')).toBeTruthy())
+    ;(root.querySelector('.goal-summary') as HTMLButtonElement).click()
+    await vi.waitFor(() => expect(root.querySelector('.goal-danger')).toBeTruthy())
+    ;(root.querySelector('.goal-danger') as HTMLButtonElement).click()
+    await nextTick()
+    expect(confirm).toHaveBeenCalled()
+    expect(posted).toEqual([])
+  })
+
+  it('deletes the goal through its own endpoint once confirmed', async () => {
+    const posted: string[] = []
+    stubGoalFetch(posted)
+    vi.stubGlobal('confirm', vi.fn(() => true))
+    const root = mount(ref('a'))
+    await vi.waitFor(() => expect(root.querySelector('.goal-summary')).toBeTruthy())
+    ;(root.querySelector('.goal-summary') as HTMLButtonElement).click()
+    await vi.waitFor(() => expect(root.querySelector('.goal-danger')).toBeTruthy())
+    ;(root.querySelector('.goal-danger') as HTMLButtonElement).click()
+    await vi.waitFor(() => expect(posted.some(url => url.endsWith('/delete'))).toBe(true))
+    // A delete must not go through cancel: that keeps the record in history.
+    expect(posted.some(url => url.endsWith('/cancel'))).toBe(false)
+  })
+})
+
 describe('goal progress display', () => {
   it('shows live output without expanding and never presents the previous run as current progress', async () => {
     let run = 'r1'

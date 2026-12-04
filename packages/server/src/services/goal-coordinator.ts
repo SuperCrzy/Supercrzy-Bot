@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import { appendGoalEvent, claimGoalRun, getOpenPersistentGoal, recordGoalProgress, requestGoalPause, settleGoalRun, type PersistentGoal } from './persistent-goals'
+import { appendGoalEvent, claimGoalRun, deleteStoppedGoal, getOpenPersistentGoal, recordGoalProgress, requestGoalPause, settleGoalRun, type PersistentGoal } from './persistent-goals'
 
 export type GoalRunResult = { outcome: 'paused' | 'waiting_user' | 'interrupted'; summary: string; progressFingerprint?: string }
 export type GoalExecutionOptions = { model?: string; language?: string; maxGoalTurns?: number }
@@ -7,7 +7,7 @@ export type GoalRunner = (input: { goal: PersistentGoal; runId: string; signal: 
 
 /** Coordinates one owned run. A runner must resolve only after its work actually stops. */
 export class GoalCoordinator {
-  private readonly running = new Map<string, { runId: string; controller: AbortController }>()
+  private readonly running = new Map<string, { runId: string; controller: AbortController; stopped: Promise<void>; markStopped: () => void }>()
   constructor(private readonly db: Database.Database, private readonly runner: GoalRunner | { create: () => GoalRunner }) {}
 
   start(sessionId: string, goalId: string, version: number, options?: GoalExecutionOptions): { runId: string; completion: Promise<void> } | undefined {
@@ -18,7 +18,9 @@ export class GoalCoordinator {
     const runId = claimGoalRun(this.db, sessionId, goalId, version)
     if (!runId) return undefined
     const controller = new AbortController()
-    this.running.set(goalId, { runId, controller })
+    let markStopped!: () => void
+    const stopped = new Promise<void>(resolve => { markStopped = resolve })
+    this.running.set(goalId, { runId, controller, stopped, markStopped })
     const emit = (event: string, payload: unknown) => {
       if (!appendGoalEvent(this.db, goalId, runId, event, payload)) throw new Error('goal_run_not_active')
     }
@@ -53,6 +55,7 @@ export class GoalCoordinator {
       })
       .finally(() => {
         if (this.running.get(goalId)?.runId === runId) this.running.delete(goalId)
+        markStopped()
       })
     return { runId, completion }
   }
@@ -64,5 +67,34 @@ export class GoalCoordinator {
     if (!runId || runId !== owned.runId) return false
     owned.controller.abort()
     return true
+  }
+
+  /**
+   * Stop whatever is running for this goal, then delete the row.
+   *
+   * A delete must not race a live runner: the runner still holds a signal and writes
+   * events aimed at a row that would no longer exist. Abort, wait for the run to
+   * settle, then delete. If the runner does not answer within the deadline the whole
+   * delete is refused — a half-removed goal is worse than asking the user to retry.
+   */
+  async remove(sessionId: string, goalId: string): Promise<{ removed: boolean; stopped: boolean; changed?: boolean }> {
+    const original = this.db.prepare('SELECT objective, acceptance FROM persistent_goals WHERE id = ? AND session_id = ?').get(goalId, sessionId) as { objective: string; acceptance: string } | undefined
+    if (!original) return { removed: false, stopped: false }
+    const owned = this.running.get(goalId)
+    if (owned) {
+      owned.controller.abort()
+      const settledInTime = await Promise.race([
+        owned.stopped.then(() => true),
+        new Promise<boolean>(resolve => {
+          const timer = setTimeout(() => resolve(false), 15_000)
+          timer.unref?.()
+        }),
+      ])
+      if (!settledInTime) return { removed: false, stopped: false }
+    }
+    const removed = deleteStoppedGoal(this.db, sessionId, goalId, original)
+    const current = !removed ? this.db.prepare('SELECT objective, acceptance FROM persistent_goals WHERE id = ? AND session_id = ?').get(goalId, sessionId) as { objective: string; acceptance: string } | undefined : undefined
+    if (current && (current.objective !== original.objective || current.acceptance !== original.acceptance)) return { removed: false, stopped: Boolean(owned), changed: true }
+    return { removed, stopped: Boolean(owned) }
   }
 }

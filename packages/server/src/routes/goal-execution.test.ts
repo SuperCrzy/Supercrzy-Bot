@@ -41,7 +41,7 @@ describe('goal execution API', () => {
     const response = await request(app.callback()).get(`/api/sessions/s/goal/${goal.id}/runs`)
     expect(response.body.runs[0].reported_tokens).toBeNull()
   })
-  it('edits stopped goals with version checks, preserving progress and blocking running edits', async () => {
+  it('edits goals with version checks, preserves progress, and applies a running edit from the next turn', async () => {
     const db = getDB(), goal = createPersistentGoal(db, 's', '旧目标', '旧验收')
     const path = `/api/sessions/s/goal/${goal.id}/edit`
     expect((await request(app.callback()).post(path).send({ version: goal.version, objective: '  ', acceptance: '' })).status).toBe(400)
@@ -51,7 +51,15 @@ describe('goal execution API', () => {
     expect((await request(app.callback()).post(path).send({ version: goal.version, objective: '过期', acceptance: '' })).status).toBe(409)
     const run = claimGoalRun(db, 's', goal.id, updated.version)!
     expect(run).toBeTruthy()
-    expect((await request(app.callback()).post(path).send({ version: updated.version + 1, objective: '运行中', acceptance: '' })).status).toBe(409)
+    // A running goal is editable on purpose: the coordinator re-reads the row between
+    // turns, so the new wording takes effect from the next turn without a restart.
+    expect((await request(app.callback()).post(path).send({ version: updated.version + 1, objective: '运行中', acceptance: '' })).status).toBe(200)
+    expect(db.prepare('SELECT objective, status, current_run_id FROM persistent_goals WHERE id = ?').get(goal.id))
+      .toEqual({ objective: '运行中', status: 'active', current_run_id: run })
+    // Settlement matches by run id, never by version, so the edited text survives it.
+    expect(settleGoalRun(db, goal.id, run, 'paused', 'stopped at a clean point')).toBe(true)
+    expect(db.prepare('SELECT objective, status FROM persistent_goals WHERE id = ?').get(goal.id))
+      .toEqual({ objective: '运行中', status: 'paused' })
   })
   it('reconciles a dead owner when the goal is read after startup', async () => {
     const db = getDB(), goal = createPersistentGoal(db, 's', '恢复任务')

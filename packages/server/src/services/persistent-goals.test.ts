@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../config', () => ({ config: { db: { path: ':memory:' } } }))
 import { getDB, initDatabase } from './database'
-import { appendGoalEvent, cancelStoppedGoal, claimGoalRun, createPersistentGoal, getLatestClosedPersistentGoal, getOpenPersistentGoal, reconcileDeadGoalRuns, recordGoalProgress, requestGoalPause, settleGoalRun } from './persistent-goals'
+import { appendGoalEvent, cancelStoppedGoal, claimGoalRun, createPersistentGoal, deleteStoppedGoal, getLatestClosedPersistentGoal, getOpenPersistentGoal, reconcileDeadGoalRuns, recordGoalProgress, requestGoalPause, settleGoalRun } from './persistent-goals'
 import { persistentGoalsRouter } from '../routes/persistent-goals'
 import { GoalCoordinator, type GoalRunResult } from './goal-coordinator'
 import { createGoalRuntime } from './goal-runtime'
@@ -231,6 +231,21 @@ describe('persistent goals storage', () => {
     const waitingAgain = getOpenPersistentGoal(db, 'a')!
     expect(cancelStoppedGoal(db, 'a', goal.id, waitingAgain.version)).toBe(true)
     expect(getOpenPersistentGoal(db, 'a')).toBeUndefined()
+  })
+
+  it('deletes a stopped goal together with its runs and events, and refuses a running one', () => {
+    const db = getDB(), goal = createPersistentGoal(db, 'a', 'removable')
+    const run = claimGoalRun(db, 'a', goal.id, goal.version)!
+    expect(appendGoalEvent(db, goal.id, run, 'note', { text: 'evidence' })).toBe(true)
+    // The runner still owns the row: deleting now would strand a live signal.
+    expect(deleteStoppedGoal(db, 'a', goal.id)).toBe(false)
+    expect(settleGoalRun(db, goal.id, run, 'paused', 'stopped at a clean point')).toBe(true)
+    expect(deleteStoppedGoal(db, 'b', goal.id)).toBe(false)
+    expect(deleteStoppedGoal(db, 'a', goal.id)).toBe(true)
+    expect(getOpenPersistentGoal(db, 'a')).toBeUndefined()
+    // Children must go with the parent, not linger as orphans.
+    expect(db.prepare('SELECT COUNT(*) AS c FROM persistent_goal_runs WHERE goal_id = ?').get(goal.id)).toEqual({ c: 0 })
+    expect(db.prepare('SELECT COUNT(*) AS c FROM persistent_goal_events WHERE goal_id = ?').get(goal.id)).toEqual({ c: 0 })
   })
 
   it('marks only definitely dead owners interrupted, without guessing elapsed time', () => {

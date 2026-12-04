@@ -29,11 +29,18 @@
           <label for="goal-edit-acceptance">{{ $t('goal.acceptance') }}</label>
           <textarea id="goal-edit-acceptance" v-model="editAcceptance" maxlength="20000" rows="2" />
           <p v-if="editGoalId !== goal.id" class="goal-error" role="alert">{{ $t('goal.editChanged') }}</p>
-          <div class="goal-actions"><button :disabled="busy || !editObjective.trim() || editGoalId !== goal.id" @click="saveEdit">{{ $t('goal.save') }}</button><button :disabled="busy" @click="editing = false">{{ $t('goal.close') }}</button></div>
+          <div v-if="editGoalId === goal.id && editVersion !== goal.version" class="goal-conflict" role="status">
+            <strong>{{ $t('goal.latestGoal') }}</strong>
+            <p>{{ goal.objective }}</p>
+            <p v-if="goal.acceptance"><strong>{{ $t('goal.acceptance') }}：</strong>{{ goal.acceptance }}</p>
+            <button type="button" :disabled="busy" @click="acceptLatestVersion">{{ $t('goal.keepDraft') }}</button>
+          </div>
+          <p v-if="goal.status === 'active'" class="goal-note">{{ $t('goal.editWhileRunning') }}</p>
+          <div class="goal-actions"><button :disabled="busy || !editObjective.trim() || editGoalId !== goal.id || editVersion !== goal.version" @click="saveEdit">{{ $t('goal.save') }}</button><button :disabled="busy" @click="editing = false">{{ $t('goal.close') }}</button></div>
         </div>
         <template v-else>
           <p v-if="goal.acceptance"><strong>{{ $t('goal.acceptance') }}：</strong>{{ goal.acceptance }}</p>
-          <button v-if="['paused', 'interrupted', 'waiting_user'].includes(goal.status)" :disabled="busy" @click="beginEdit">{{ $t('goal.edit') }}</button>
+          <button v-if="['paused', 'interrupted', 'waiting_user', 'active'].includes(goal.status)" :disabled="busy" @click="beginEdit">{{ $t('goal.edit') }}</button>
           <label v-if="['paused', 'interrupted', 'waiting_user'].includes(goal.status)" class="goal-turn-limit">
             {{ $t('goal.turnLimit') }}
             <select v-model.number="maxGoalTurns" :disabled="busy">
@@ -41,6 +48,7 @@
             </select>
           </label>
           <p v-if="maxGoalTurns > 3 && ['paused', 'interrupted', 'waiting_user'].includes(goal.status)" class="goal-note">{{ $t('goal.turnCost') }}</p>
+          <button type="button" :disabled="busy" class="goal-danger" @click="remove">{{ $t('goal.delete') }}</button>
         </template>
         <p v-if="goal.last_result && goal.status !== 'interrupted'"><strong>{{ $t('goal.lastResult') }}：</strong>{{ goal.last_result }}</p>
         <p v-if="visibleStream" class="goal-output">{{ visibleStream }}</p>
@@ -66,7 +74,7 @@
         <GoalRunList v-if="historySelected === item.id" :runs="historyRuns" :loading="historyRunsLoading" :error="historyRunsError" />
       </div>
     </div>
-    <p v-if="error" class="goal-error" role="alert">{{ error }} <button type="button" @click="refresh">{{ $t('goal.retry') }}</button></p>
+    <p v-if="error" class="goal-error" role="alert">{{ error }} <button type="button" @click="retryRefresh">{{ $t('goal.retry') }}</button></p>
   </section>
 </template>
 
@@ -146,6 +154,7 @@ function openCreate() {
   if (goal.value) { expanded.value = true; return }
   creating.value = true
 }
+function retryRefresh() { error.value = ''; void refresh() }
 function toggleDetails() { expanded.value = !expanded.value; if (expanded.value) void refresh() }
 defineExpose({ openCreate })
 const elapsed = computed(() => {
@@ -253,8 +262,8 @@ async function refresh() {
         } catch { if (stamp === generation && goal.value?.id === next.id) runsError.value = true }
       }
     }
-    error.value = ''
-  } catch { if (stamp === generation) error.value = t('goal.loadError') }
+    if (error.value === t('goal.loadError')) error.value = ''
+  } catch { if (stamp === generation && !error.value) error.value = t('goal.loadError') }
   finally {
     if (loadingGeneration === stamp) {
       loadingGeneration = null
@@ -272,8 +281,11 @@ async function refresh() {
  */
 function messageFor(code: string): string {
   if (code === 'not_signed_in') return t('goal.notSignedIn')
-  if (code === 'goal_changed' || code === 'invalid_version') return t('goal.goalChanged')
+  if (code === 'goal_changed_or_running' && editing.value) return t('goal.editConflict')
+  if (['goal_changed', 'invalid_version', 'goal_changed_or_running', 'goal_not_owned_or_changed'].includes(code)) return t('goal.goalChanged')
   if (code === 'goal_not_startable' || code === 'interruption_review_required') return t('goal.notStartable')
+  if (code === 'goal_not_found') return t('goal.notFound')
+  if (code === 'goal_still_running') return t('goal.stillRunning')
   return t('goal.actionError')
 }
 
@@ -292,17 +304,30 @@ async function post(url: string, body: unknown) {
   } finally { if (stamp === generation) busy.value = false }
 }
 async function create() { if (await post(base(), { objective: objective.value, acceptance: acceptance.value })) { creating.value = false; objective.value = ''; acceptance.value = '' } }
-function beginEdit() { if (!goal.value) return; editGoalId.value = goal.value.id; editObjective.value = goal.value.objective; editAcceptance.value = goal.value.acceptance; editVersion.value = goal.value.version; editing.value = true }
+function beginEdit() { if (!goal.value) return; error.value = ''; editGoalId.value = goal.value.id; editObjective.value = goal.value.objective; editAcceptance.value = goal.value.acceptance; editVersion.value = goal.value.version; editing.value = true }
+function acceptLatestVersion() { if (goal.value && goal.value.id === editGoalId.value) { editVersion.value = goal.value.version; error.value = '' } }
 async function saveEdit() { if (!goal.value || goal.value.id !== editGoalId.value) return; if (await post(`${base()}/${encodeURIComponent(editGoalId.value)}/edit`, { version: editVersion.value, objective: editObjective.value, acceptance: editAcceptance.value })) editing.value = false }
-async function action(kind: 'start' | 'pause' | 'cancel' | 'complete', extra: Record<string, unknown> = {}) {
-  const g = goal.value; if (!g) return
-  await post(`${base()}/${encodeURIComponent(g.id)}/${kind}`, { version: g.version, ...extra })
+async function action(kind: 'start' | 'pause' | 'cancel' | 'complete' | 'delete', extra: Record<string, unknown> = {}) {
+  const g = goal.value; if (!g) return false
+  return post(`${base()}/${encodeURIComponent(g.id)}/${kind}`, { version: g.version, ...extra })
 }
 async function start() {
   if (goal.value?.status === 'interrupted' && !window.confirm(t('goal.reviewConfirm'))) return
   await action('start', { acknowledgeInterrupted: goal.value?.status === 'interrupted', model: app.currentModel || undefined, language: locale.value, maxGoalTurns: maxGoalTurns.value })
 }
 async function cancel() { if (window.confirm(t('goal.cancelConfirm'))) { await action('cancel'); if (historyOpen.value) await loadHistory() } }
+
+/**
+ * Deleting is the only irreversible action on this bar, so it always asks first and
+ * says a different thing when the goal is still running. Cancelling keeps the record
+ * for history; this removes the goal together with its runs and events.
+ */
+async function remove() {
+  const g = goal.value; if (!g) return
+  const running = g.status === 'active' || g.status === 'pausing'
+  if (!window.confirm(t(running ? 'goal.deleteRunningConfirm' : 'goal.deleteConfirm'))) return
+  if (await action('delete')) { expanded.value = false; editing.value = false; if (historyOpen.value) await loadHistory() }
+}
 async function complete() { if (window.confirm(t('goal.completeConfirm'))) { await action('complete'); if (historyOpen.value) await loadHistory() } }
 async function loadHistory() {
   const stamp = generation
@@ -322,7 +347,7 @@ async function toggleHistoryRuns(id: string) {
 }
 async function confirmTool(id: string, decision: 'allow' | 'deny') { await post('/api/chat/tool-confirm', { toolCallId: id, decision }) }
 async function answer(id: string, value: string) { if (!value.trim()) return; if (await post('/api/chat/question-answer', { questionId: id, answer: value }) && replies.value[id] === value) { delete replies.value[id]; saveReplies() } }
-watch(() => [props.sessionId, account.accountId], () => { generation++; refreshQueued = false; goal.value = null; draftScope = ''; creating.value = false; editing.value = false; editObjective.value = ''; editAcceptance.value = ''; objective.value = ''; acceptance.value = ''; replies.value = {}; expanded.value = false; historyOpen.value = false; history.value = []; historySelected.value = ''; historyRuns.value = []; historyRunsLoading.value = false; historyRunsError.value = false; runs.value = []; runsError.value = false; maxGoalTurns.value = 3; pending.value = { questions: [], confirmations: [] }; pendingTools.value = {}; streamText.value = ''; streamRun = ''; cursor = 0; busy.value = false; void refresh() }, { immediate: true })
+watch(() => [props.sessionId, account.accountId], () => { generation++; refreshQueued = false; error.value = ''; goal.value = null; draftScope = ''; creating.value = false; editing.value = false; editObjective.value = ''; editAcceptance.value = ''; objective.value = ''; acceptance.value = ''; replies.value = {}; expanded.value = false; historyOpen.value = false; history.value = []; historySelected.value = ''; historyRuns.value = []; historyRunsLoading.value = false; historyRunsError.value = false; runs.value = []; runsError.value = false; maxGoalTurns.value = 3; pending.value = { questions: [], confirmations: [] }; pendingTools.value = {}; streamText.value = ''; streamRun = ''; cursor = 0; busy.value = false; void refresh() }, { immediate: true })
 const timer = setInterval(() => { now.value = Date.now(); void refresh() }, 2000)
 onBeforeUnmount(() => { disposed = true; generation++; clearInterval(timer) })
 </script>
@@ -349,5 +374,8 @@ onBeforeUnmount(() => { disposed = true; generation++; clearInterval(timer) })
 .goal-output, .goal-pending pre { max-height: 180px; overflow: auto; white-space: pre-wrap; }
 .goal-turn-limit { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; }
 .goal-turn-limit select { color: inherit; background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: 6px; padding: 3px 6px; }
+.goal-conflict { border: 1px solid var(--border-color); border-radius: 6px; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal-error { color: var(--error, #c33); margin: 4px 0; }
+.goal-danger { color: var(--error, #c33) !important; }
+.goal-danger:hover { background: var(--bg-hover); }
 </style>

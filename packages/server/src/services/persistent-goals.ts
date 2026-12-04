@@ -55,12 +55,19 @@ export function getLatestClosedPersistentGoal(db: Database.Database, sessionId: 
   }
 }
 
-/** Edit only a stopped goal at the exact version the user reviewed. */
-export function updateStoppedGoal(db: Database.Database, sessionId: string, id: string, version: number, objective: string, acceptance: string): boolean {
+/**
+ * Edit a goal that has not finished yet, at the exact version the user reviewed.
+ *
+ * A running goal is editable: the coordinator re-reads the row between turns, so the
+ * new wording applies from the next turn while the current one finishes normally. That
+ * is also why the version guard matters — settlement bumps the version too, so a stale
+ * edit is refused instead of overwriting text the user has not seen.
+ */
+export function updateOpenGoal(db: Database.Database, sessionId: string, id: string, version: number, objective: string, acceptance: string): boolean {
   const text = objective.trim(), criteria = acceptance.trim()
   if (!Number.isSafeInteger(version) || version < 1 || !text || text.length > 20_000 || criteria.length > 20_000) throw new Error('invalid_goal')
   return db.prepare(`UPDATE persistent_goals SET objective = ?, acceptance = ?, version = version + 1, updated_at = ?
-    WHERE id = ? AND session_id = ? AND version = ? AND status IN ('paused', 'interrupted', 'waiting_user') AND current_run_id IS NULL`)
+    WHERE id = ? AND session_id = ? AND version = ? AND status IN ('paused', 'interrupted', 'waiting_user', 'active')`)
     .run(text, criteria, Date.now(), id, sessionId, version).changes === 1
 }
 
@@ -109,6 +116,25 @@ export function cancelStoppedGoal(db: Database.Database, sessionId: string, id: 
     WHERE id = ? AND session_id = ? AND version = ? AND status IN ('paused', 'interrupted', 'waiting_user') AND current_run_id IS NULL`)
     .run(Date.now(), id, sessionId, version)
   return result.changes === 1
+}
+
+/**
+ * Remove a goal and everything attached to it.
+ *
+ * This is a delete, not a status change: a cancelled goal stays visible in history,
+ * a removed one must disappear with its runs and events (both declare
+ * ON DELETE CASCADE). A goal whose run is still owned is refused here — the
+ * coordinator has to stop that run first, it is the only place that holds the
+ * controller.
+ *
+ * During a running delete, preserve text changed after the delete was requested.
+ * The version itself can legitimately advance when the run settles.
+ */
+export function deleteStoppedGoal(db: Database.Database, sessionId: string, id: string, expected?: { objective: string; acceptance: string }): boolean {
+  if (expected) return db.prepare('DELETE FROM persistent_goals WHERE id = ? AND session_id = ? AND current_run_id IS NULL AND objective = ? AND acceptance = ?')
+    .run(id, sessionId, expected.objective, expected.acceptance).changes === 1
+  return db.prepare('DELETE FROM persistent_goals WHERE id = ? AND session_id = ? AND current_run_id IS NULL')
+    .run(id, sessionId).changes === 1
 }
 
 /** Completion is an explicit user decision, never inferred from an Agent turn. */

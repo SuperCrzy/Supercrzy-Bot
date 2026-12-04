@@ -1,6 +1,6 @@
 import Router from 'koa-router'
 import { getDB } from '../services/database'
-import { cancelStoppedGoal, completeStoppedGoal, createPersistentGoal, getOpenPersistentGoal, goalOwnerIsAlive, listGoalEvents, listGoalRuns, reconcileDeadGoalRuns, updateStoppedGoal } from '../services/persistent-goals'
+import { cancelStoppedGoal, completeStoppedGoal, createPersistentGoal, getOpenPersistentGoal, goalOwnerIsAlive, listGoalEvents, listGoalRuns, reconcileDeadGoalRuns, updateOpenGoal } from '../services/persistent-goals'
 import { createGoalRuntime } from '../services/goal-runtime'
 import { handleAgentChat } from '../services/chat'
 import { getPendingConfirmationMeta, hasPendingQuestion, requestStop } from '../services/agent'
@@ -63,6 +63,34 @@ persistentGoalsRouter.post('/:goalId/cancel', ctx => {
   ctx.body = { ok: true }
 })
 
+/**
+ * Remove a goal for good, stopping its run first when one is live.
+ *
+ * Cancelling keeps the record for history; this is the only path that deletes it,
+ * so it is also the only one a user reaches through an explicit confirm dialog.
+ * When provided, the reviewed version is checked before stopping the run. The
+ * stop may advance the version, so later deletion guards the reviewed content instead.
+ */
+persistentGoalsRouter.post('/:goalId/delete', async ctx => {
+  const db = getDB()
+  const goalId = ctx.params.goalId, sessionId = ctx.params.sessionId
+  const body = ctx.request.body as { version?: unknown } | undefined
+  if (body?.version !== undefined && (typeof body.version !== 'number' || !Number.isSafeInteger(body.version) || body.version < 1)) {
+    ctx.status = 400; ctx.body = { error: 'invalid_version' }; return
+  }
+  const goal = db.prepare('SELECT version FROM persistent_goals WHERE id = ? AND session_id = ?').get(goalId, sessionId) as { version: number } | undefined
+  if (!goal) { ctx.status = 404; ctx.body = { error: 'goal_not_found' }; return }
+  if (body?.version !== undefined && body.version !== goal.version) { ctx.status = 409; ctx.body = { error: 'goal_changed' }; return }
+  const result = await getRuntime(db).remove(sessionId, goalId)
+  if (!result.removed) {
+    ctx.status = 409
+    const stillExists = db.prepare('SELECT 1 FROM persistent_goals WHERE id = ? AND session_id = ?').get(goalId, sessionId)
+    ctx.body = { error: result.changed ? 'goal_changed' : stillExists ? 'goal_still_running' : 'goal_not_found' }
+    return
+  }
+  ctx.body = { ok: true, stopped: result.stopped }
+})
+
 persistentGoalsRouter.post('/:goalId/edit', ctx => {
   const body = ctx.request.body as { version?: unknown; objective?: unknown; acceptance?: unknown } | undefined
   if (typeof body?.version !== 'number' || !Number.isSafeInteger(body.version) || body.version < 1 ||
@@ -70,7 +98,7 @@ persistentGoalsRouter.post('/:goalId/edit', ctx => {
       typeof body.acceptance !== 'string' || body.acceptance.trim().length > 20_000) {
     ctx.status = 400; ctx.body = { error: 'invalid_goal' }; return
   }
-  if (!updateStoppedGoal(getDB(), ctx.params.sessionId, ctx.params.goalId, body.version, body.objective, body.acceptance)) {
+  if (!updateOpenGoal(getDB(), ctx.params.sessionId, ctx.params.goalId, body.version, body.objective, body.acceptance)) {
     ctx.status = 409; ctx.body = { error: 'goal_changed_or_running' }; return
   }
   ctx.body = { ok: true }
