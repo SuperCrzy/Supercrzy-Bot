@@ -43,7 +43,8 @@ let db: Database.Database
 let baseUrl: string
 let remote: typeof import('./remote-task-bridge')
 let providerRequests: Array<{ messages?: Array<{ role: string; content: unknown; reasoning_content?: string }>; stream?: boolean; temperature?: number }> = []
-let providerMode: 'answer' | 'compare-mixed' | 'billing-429' | 'goal-propose' | 'usage-final' | 'reasoning-final' | 'file-read' | 'goal-continue' | 'bad-args' | 'write-invalid' | 'write-ok' | 'write-read' | 'research' | 'research-fetch' | 'stall' | 'approval' | 'question' | 'disconnect' = 'answer'
+let providerMode: 'answer' | 'compare-mixed' | 'billing-429' | 'goal-propose' | 'usage-final' | 'reasoning-final' | 'file-read' | 'goal-continue' | 'bad-args' | 'write-invalid' | 'write-ok' | 'write-read' | 'research' | 'research-fetch' | 'stall' | 'approval' | 'question' | 'disconnect' | 'browser-fixture' = 'answer'
+let browserFixtureUrl = ''
 let providerDisconnected = false
 let researchFetchSuccess = false
 const originalEnv = { ...process.env }
@@ -85,6 +86,15 @@ beforeAll(async () => {
         return
       }
       res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (providerMode === 'browser-fixture') {
+        const delta = providerRequests.length === 1
+          ? { tool_calls: [{ index: 0, id: 'browser-test-1', type: 'function', function: { name: 'browser', arguments: JSON.stringify({ action: 'navigate', url: browserFixtureUrl }) } }] }
+          : providerRequests.length === 2
+            ? { tool_calls: [{ index: 0, id: 'browser-test-2', type: 'function', function: { name: 'browser', arguments: JSON.stringify({ action: 'read' }) } }] }
+            : { content: 'Fixture reviewed.' }
+        res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`)
+        return
+      }
       if (providerMode === 'disconnect') {
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Partial reply' } }] })}\n\n`)
         setTimeout(() => res.destroy(), 30)
@@ -817,6 +827,121 @@ describe('real agent bridge', () => {
       expect(body).not.toContain('[DONE]')
     } finally { providerMode = 'answer'; providerRequests = [] }
   })
+
+  it('cloud worker real agent reads a fixture through the actual chat route and saves the answer', async () => {
+    providerRequests = []
+    providerMode = 'file-read'
+    writeFileSync(join(isolation.root, 'input.txt'), 'cloud integration fixture')
+    const { CloudTaskStore } = await import('./cloud-task-store')
+    const { runNextCloudTask } = await import('./cloud-task-runner')
+    const { makeCloudAgentExecutor } = await import('./cloud-agent-adapter')
+    const { requestStop } = await import('./agent')
+    const store = new CloudTaskStore(db)
+    const input = { accountId: 'cloud-test-account', taskId: 'cloud-real-agent', targetId: 'fixture', environmentId: 'fixture-env', prompt: 'Read input.txt' }
+    store.enqueue(input)
+    try {
+      const execute = makeCloudAgentExecutor({ db, baseUrl, requestStop })
+      expect(await runNextCloudTask({ store, accountId: input.accountId, targetId: input.targetId, execute })).toMatchObject({ recorded: true, outcome: 'completed' })
+      expect(store.get(input.accountId, input.taskId)).toMatchObject({ status: 'completed', result: 'Read completed.' })
+      expect(providerRequests).toHaveLength(2)
+      expect(providerRequests[1].messages?.some(message => message.role === 'tool' && String(message.content).includes('cloud integration fixture'))).toBe(true)
+      expect(store.events(input.accountId, input.taskId).map(event => event.kind)).toEqual(['queued', 'started', 'progress', 'completed'])
+    } finally { providerMode = 'answer'; providerRequests = [] }
+  }, 15_000)
+
+  it('cloud worker real agent stops when a question cannot be delivered', async () => {
+    providerRequests = []
+    providerMode = 'question'
+    const { CloudTaskStore } = await import('./cloud-task-store')
+    const { runNextCloudTask } = await import('./cloud-task-runner')
+    const { makeCloudAgentExecutor } = await import('./cloud-agent-adapter')
+    const { requestStop } = await import('./agent')
+    const store = new CloudTaskStore(db)
+    const input = { accountId: 'cloud-test-account', taskId: 'cloud-real-question', targetId: 'fixture', environmentId: 'fixture-question-env', prompt: 'Ask a question' }
+    store.enqueue(input)
+    try {
+      const execute = makeCloudAgentExecutor({ db, baseUrl, requestStop })
+      expect(await runNextCloudTask({ store, accountId: input.accountId, targetId: input.targetId, execute })).toMatchObject({ recorded: true, outcome: 'interrupted' })
+      expect(store.get(input.accountId, input.taskId)?.status).toBe('interrupted')
+      expect(store.events(input.accountId, input.taskId).map(event => event.kind)).toContain('progress')
+      expect(providerRequests).toHaveLength(1)
+    } finally { providerMode = 'answer'; providerRequests = [] }
+  }, 15_000)
+
+  it('cloud worker real agent drives the local browser against a disposable page', async ({ skip }) => {
+    const browser = await import('./ai-browser')
+    if (!browser.detectBrowserPath()) { skip(); return }
+    const site = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(`<title>Local fixture</title><body>browser fixture 4821 ${'正文'.repeat(500)} 结尾内容9573</body>`) })
+    await new Promise<void>(resolve => site.listen(0, '127.0.0.1', resolve))
+    browserFixtureUrl = `http://127.0.0.1:${(site.address() as { port: number }).port}/`
+    const previousMode = process.env.BROWSER_MODE
+    process.env.BROWSER_MODE = 'launch'
+    providerRequests = []; providerMode = 'browser-fixture'
+    const { CloudTaskStore } = await import('./cloud-task-store')
+    const { runNextCloudTask } = await import('./cloud-task-runner')
+    const { makeCloudAgentExecutor } = await import('./cloud-agent-adapter')
+    const { requestStop } = await import('./agent')
+    const store = new CloudTaskStore(db)
+    const input = { accountId: 'cloud-test-account', taskId: 'cloud-real-browser', targetId: 'fixture', environmentId: 'fixture-browser-env', prompt: 'Read the local test page' }
+    store.enqueue(input)
+    try {
+      expect(await runNextCloudTask({ store, accountId: input.accountId, targetId: input.targetId, execute: makeCloudAgentExecutor({ db, baseUrl, requestStop }) })).toMatchObject({ recorded: true, outcome: 'completed' })
+      expect(providerRequests.length).toBeGreaterThanOrEqual(3)
+      expect(providerRequests[1].messages?.some(message => message.role === 'tool' && String(message.content).includes('browser fixture 4821'))).toBe(true)
+      expect(providerRequests[1].messages?.some(message => message.role === 'tool' && String(message.content).includes('结尾内容9573'))).toBe(false)
+      expect(providerRequests[2].messages?.some(message => message.role === 'tool' && String(message.content).includes('结尾内容9573'))).toBe(true)
+      expect(store.get(input.accountId, input.taskId)?.result).toBe('Fixture reviewed.')
+    } finally {
+      await browser.closeAllBrowsers()
+      await new Promise<void>(resolve => site.close(() => resolve()))
+      if (previousMode === undefined) delete process.env.BROWSER_MODE; else process.env.BROWSER_MODE = previousMode
+      providerMode = 'answer'; providerRequests = []; browserFixtureUrl = ''
+    }
+  }, 30_000)
+
+  it('browser real page types only into the requested or focused input', async ({ skip }) => {
+    const browser = await import('./ai-browser')
+    if (!browser.detectBrowserPath()) { skip(); return }
+    const page = `<!doctype html><meta charset="utf-8"><input placeholder="搜索" oninput="document.querySelector('#result').textContent=this.value"><button>移开焦点</button><p id="result">empty</p><p>${'正文'.repeat(300)}😀末尾标识</p>`
+    const site = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(page) })
+    await new Promise<void>(resolve => site.listen(0, '127.0.0.1', resolve))
+    const previousMode = process.env.BROWSER_MODE
+    process.env.BROWSER_MODE = 'launch'
+    const h = browser.browserSession(browser.browserKey('test-browser-input'))
+    try {
+      const nav = await h.navigate(`http://127.0.0.1:${(site.address() as { port: number }).port}/`)
+      expect(nav.error).toBeUndefined()
+      expect(await h.typeText('甲', '搜索')).toMatchObject({ ok: true })
+      expect((await h.read()).text).toContain('甲')
+      expect(await h.typeText('错误内容', '不存在的输入框')).toMatchObject({ ok: false })
+      expect((await h.read()).text).not.toContain('错误内容')
+      expect(await h.typeText('乙')).toMatchObject({ ok: true })
+      expect((await h.read()).text).toContain('甲乙')
+      expect(await h.clickText('移开焦点')).toMatchObject({ ok: true })
+      expect(await h.typeText('不应出现')).toMatchObject({ ok: false })
+      expect((await h.read()).text).not.toContain('不应出现')
+      const browserTool = (await import('../tools/browser')).default
+      const content = await browserTool.execute({ action: 'read', maxChars: 1000 }, { sessionId: 'test-browser-input' })
+      expect(content).toContain('末尾标识')
+      const first = String(await browserTool.execute({ action: 'read', maxChars: 100 }, { sessionId: 'test-browser-input' }))
+      const version = /pageVersion: ([a-f0-9]{64})/.exec(first)?.[1]
+      expect(version).toBeDefined()
+      const second = await browserTool.execute({ action: 'read', maxChars: 1000, offset: 100, pageVersion: version }, { sessionId: 'test-browser-input' })
+      expect(second).toContain('末尾标识')
+      const whole = await h.readPage!(0, 1000)
+      const emojiOffset = whole.text.indexOf('😀')
+      expect(emojiOffset).toBeGreaterThan(0)
+      expect((await h.readPage!(emojiOffset, 1)).text).toBe('😀')
+      await expect(h.readPage!(emojiOffset + 1, 1)).rejects.toThrow('读取位置位于字符中间')
+      expect(await h.typeText('页面变化', '搜索')).toMatchObject({ ok: true })
+      const changed = await browserTool.execute({ action: 'read', maxChars: 1000, offset: 100, pageVersion: version }, { sessionId: 'test-browser-input' })
+      expect(changed).toContain('页面内容已变化')
+    } finally {
+      await browser.closeAllBrowsers()
+      await new Promise<void>(resolve => site.close(() => resolve()))
+      if (previousMode === undefined) delete process.env.BROWSER_MODE; else process.env.BROWSER_MODE = previousMode
+    }
+  }, 30_000)
 
   it('runs the real chat and agent loop, persists the answer, and does not repeat a duplicate', async () => {
     const events: string[] = []
