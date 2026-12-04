@@ -36,4 +36,12 @@ describe('uploaded file response safety', () => {
       expect(res.headers['content-disposition']).toBe('inline')
     }
   })
+
+  it('reports whether a queued attachment still exists to HEAD requests', async () => {
+    writeFileSync(join(dir, 'uploads', 'queued.png'), 'test')
+    const present = await request(app.callback()).head('/api/upload/files/queued.png')
+    expect(present.status).toBe(200)
+    const missing = await request(app.callback()).head('/api/upload/files/missing.png')
+    expect(missing.status).toBe(404)
+  })
 })

@@ -16,6 +16,7 @@
       >
         <div class="compare-col-head">
           <span class="compare-col-name">{{ c.label }}</span>
+          <button v-if="c.done && c.text.trim()" type="button" class="compare-quote" @click="$emit('quote', { label: c.label, text: c.text, partial: !!c.error })">{{ $t('chat.compareQuote') }}</button>
           <span v-if="c.error" class="compare-col-badge err">{{ $t('chat.compareFailed') }}</span>
           <span v-else-if="c.done" class="compare-col-badge ok">{{ $t('chat.compareDoneShort') }}</span>
           <span v-else class="compare-col-badge typing">{{ $t('chat.compareTyping') }}</span>
@@ -38,6 +39,7 @@
       >
         <div class="compare-col-head">
           <span class="compare-col-name">{{ r.label }}</span>
+          <button v-if="r.content && r.content.trim()" type="button" class="compare-quote" @click="$emit('quote', { label: r.label, text: r.content, partial: !!r.error })">{{ $t('chat.compareQuote') }}</button>
           <span v-if="r.error" class="compare-col-badge err">{{ $t('chat.compareFailed') }}</span>
         </div>
         <div v-if="r.content" class="compare-col-body" v-html="renderMd(r.content)"></div>
@@ -61,6 +63,7 @@ const props = defineProps<{
   liveReco?: string
   liveFinished?: boolean
 }>()
+defineEmits<{ quote: [result: { label: string; text: string; partial: boolean }] }>()
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
 
@@ -146,6 +149,7 @@ const recoText = computed(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.compare-quote { margin-left: auto; border: 0; background: transparent; color: var(--accent); cursor: pointer; white-space: nowrap; font-size: 12px; }
 .compare-col-badge {
   font-size: 10px;
   padding: 1px 6px;

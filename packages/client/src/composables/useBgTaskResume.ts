@@ -17,6 +17,7 @@ import type { ChatMessage } from '@/types'
 
 export interface BgTaskDonePayload {
   id: string
+  sessionId: string
   title?: string
   exitCode?: number | null
   tail?: string
@@ -30,10 +31,12 @@ export interface UseBgTaskResumeOptions {
     assistantMsg: ChatMessage,
     apiMessages: Array<{ role: string; content: string }>,
     bgResume: { taskId: string; title?: string; exitCode?: number | null; tail?: string },
+    sessionId: string,
   ) => Promise<void>
   addMessage: (sessionId: string, msg: ChatMessage) => void
-  setLoading: (v: boolean) => void
-  setAbort: (c: AbortController | null) => void
+  persistMessage: (sessionId: string, messageId: string) => Promise<void>
+  setLoading: (sessionId: string, v: boolean) => void
+  setAbort: (sessionId: string, c: AbortController | null) => void
   newAbort: () => AbortController
 }
 
@@ -42,7 +45,7 @@ export function useBgTaskResume(opts: UseBgTaskResumeOptions) {
     if (!task?.id) return
     if (opts.isLoading()) return
     const sid = opts.currentSessionId()
-    if (!sid) return
+    if (!sid || task.sessionId !== sid) return
 
     const assistantMsg: ChatMessage = {
       id: crypto.randomUUID(),
@@ -52,20 +55,21 @@ export function useBgTaskResume(opts: UseBgTaskResumeOptions) {
       flow: [],
     }
     opts.addMessage(sid, assistantMsg)
-    opts.setLoading(true)
-    opts.setAbort(opts.newAbort())
+    opts.setLoading(sid, true)
+    opts.setAbort(sid, opts.newAbort())
     try {
       await opts.send(assistantMsg, [], {
         taskId: task.id,
         title: task.title,
         exitCode: task.exitCode ?? null,
         tail: task.tail,
-      })
+      }, sid)
     } catch {
       // 续跑失败不改写正文（会把本轮答案顶掉）：留空，任务结果仍在浮条上
     } finally {
-      opts.setLoading(false)
-      opts.setAbort(null)
+      try { await opts.persistMessage(sid, assistantMsg.id) } catch { /* keep the result in memory; store reports persistence errors */ }
+      opts.setLoading(sid, false)
+      opts.setAbort(sid, null)
     }
   }
 

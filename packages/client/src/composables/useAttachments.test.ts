@@ -55,6 +55,7 @@ describe('attachment uploads', () => {
     session.value = 'b'
     const two = app.handleFileSelect(event('b.txt'))
     expect(app.uploading.value).toBe(true)
+    expect(app.uploadingCurrent.value).toBe(true)
     first.resolve(Response.json({ files: [{ id: 'a', name: 'a.txt', type: 'text/plain' }] }))
     await one
     expect(app.uploading.value).toBe(true)
@@ -62,10 +63,64 @@ describe('attachment uploads', () => {
     second.resolve(Response.json({ files: [{ id: 'b', name: 'b.txt', type: 'text/plain' }] }))
     await two
     expect(app.uploading.value).toBe(false)
+    expect(app.uploadingCurrent.value).toBe(false)
     expect(files.value.map(f => f.name)).toEqual(['b.txt'])
     session.value = 'a'
     expect(files.value.map(f => f.name)).toEqual(['a.txt'])
     expect(text.value).toBe('draft A')
     scope.stop()
   })
+})
+
+it('does not attach an upload when the account changes during the request, even if it changes back', async () => {
+  const session = ref<string | null>('a'), account = ref('one'), files = ref<Attachment[]>([]), scope = effectScope()
+  const upload = deferred<Response>(), errors = vi.fn()
+  vi.stubGlobal('fetch', vi.fn(() => upload.promise))
+  const app = scope.run(() => {
+    const drafts = useSessionDrafts(() => session.value, ref(''), files, () => account.value)
+    return useAttachments({ uploadedFiles: files, sessionId: () => session.value ?? undefined, accountId: () => account.value,
+      addAttachments: drafts.addAttachments, updateAttachment: drafts.updateAttachment, fileInputRef: ref(null), t: key => key, onError: errors })
+  })!
+  const request = app.handleFileSelect(event('file.txt'))
+  account.value = 'two'; account.value = 'one'
+  upload.resolve(Response.json({ files: [{ id: 'f', name: 'file.txt', type: 'text/plain' }] }))
+  await request
+  expect(files.value).toEqual([])
+  expect(errors).toHaveBeenCalledWith('chat.uploadAccountChanged')
+  scope.stop()
+})
+
+it('does not apply an OCR result after an account change', async () => {
+  const session = ref<string | null>('a'), account = ref('one'), files = ref<Attachment[]>([]), scope = effectScope()
+  const ocr = deferred<Response>()
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ files: [{ id: 'img', name: 'img.png', type: 'image/png', url: '/img' }] })).mockReturnValueOnce(ocr.promise))
+  const app = scope.run(() => {
+    const drafts = useSessionDrafts(() => session.value, ref(''), files, () => account.value)
+    return useAttachments({ uploadedFiles: files, sessionId: () => session.value ?? undefined, accountId: () => account.value,
+      addAttachments: drafts.addAttachments, updateAttachment: drafts.updateAttachment, fileInputRef: ref(null), t: key => key, onError: vi.fn() })
+  })!
+  await app.handleFileSelect(event('img.png'))
+  account.value = 'two'; account.value = 'one'
+  ocr.resolve(Response.json({ texts: ['stale OCR'] }))
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(files.value[0]?.ocrTexts).toBeUndefined()
+  scope.stop()
+})
+
+it('blocks only the conversation and account with an upload in flight', async () => {
+  const session = ref<string | null>('a'), account = ref('one'), files = ref<Attachment[]>([]), scope = effectScope()
+  const upload = deferred<Response>()
+  vi.stubGlobal('fetch', vi.fn(() => upload.promise))
+  const app = scope.run(() => {
+    const drafts = useSessionDrafts(() => session.value, ref(''), files, () => account.value)
+    return useAttachments({ uploadedFiles: files, sessionId: () => session.value ?? undefined, accountId: () => account.value,
+      addAttachments: drafts.addAttachments, updateAttachment: drafts.updateAttachment, fileInputRef: ref(null), t: key => key, onError: vi.fn() })
+  })!
+  const request = app.handleFileSelect(event('file.txt'))
+  expect(app.uploadingCurrent.value).toBe(true)
+  session.value = 'b'; expect(app.uploadingCurrent.value).toBe(false)
+  session.value = 'a'; expect(app.uploadingCurrent.value).toBe(true)
+  account.value = 'two'; expect(app.uploadingCurrent.value).toBe(false)
+  upload.resolve(Response.json({ files: [] })); await request
+  scope.stop()
 })

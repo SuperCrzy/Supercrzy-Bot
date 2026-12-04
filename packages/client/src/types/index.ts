@@ -175,6 +175,7 @@ export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error'
 // ===== ChatMessage =====
 export interface ChatMessage {
   id: string
+  branchRevision?: string
   role: 'user' | 'assistant' | 'system'
   /** 2026-08-29 超级协作平台：发言人标识（执行AI/质检AI/议院/模型名），undefined=单AI */
   actor?: string

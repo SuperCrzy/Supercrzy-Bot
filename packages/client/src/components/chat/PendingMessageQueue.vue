@@ -7,6 +7,8 @@
     </div>
     <div v-for="item in items" :key="item.id" class="pending-queue-item">
       <span class="pending-queue-text" :title="item.text">{{ item.text }}</span>
+      <span v-if="item.attachments?.length" class="pending-queue-files">{{ $t('chat.fileCount', { n: item.attachments.length }) }}</span>
+      <span v-if="item.attachmentError" class="pending-queue-files" role="alert">{{ $t('chat.queueAttachmentInvalid') }}</span>
       <button class="queue-action" type="button" :aria-label="$t('chat.editQueued')" :title="$t('chat.editQueued')" @click="$emit('edit', item.id)">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
       </button>

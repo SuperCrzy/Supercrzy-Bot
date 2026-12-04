@@ -1,11 +1,12 @@
 import Router from 'koa-router'
 import type { Context } from 'koa'
 import { v4 as uuidv4 } from 'uuid'
-import { existsSync, mkdirSync, unlinkSync, createReadStream, readFileSync } from 'fs'
+import { existsSync, mkdirSync, unlinkSync, createReadStream } from 'fs'
 import { join, extname, basename } from 'path'
 import { getDB } from '../services/database'
 import multer from '@koa/multer'
 import { config } from '../config'
+import { extractUploadText } from '../services/upload-document-text'
 
 export const uploadRouter = new Router({ prefix: '/api/upload' })
 
@@ -147,7 +148,7 @@ uploadRouter.get('/files/:filename', (ctx: Context) => {
 })
 
 // Read text content of uploaded file (for Agent to process)
-uploadRouter.get('/read/:id', (ctx: Context) => {
+uploadRouter.get('/read/:id', async (ctx: Context) => {
   const db = getDB()
   const upload = db.prepare('SELECT * FROM uploads WHERE id = ?').get(ctx.params.id) as any
 
@@ -165,30 +166,9 @@ uploadRouter.get('/read/:id', (ctx: Context) => {
   }
 
   const mime = upload.mime_type || ''
-  const isText = mime.startsWith('text/') ||
-    mime === 'application/json' ||
-    mime === 'application/xml' ||
-    mime === 'application/yaml' ||
-    mime === 'application/javascript'
-
-  if (!isText) {
-    ctx.body = {
-      readable: false,
-      type: mime,
-      name: upload.original_name,
-      message: `Cannot extract text from ${mime} files. The agent can reference this file at: ${upload.url}`,
-    }
-    return
-  }
-
   try {
-    const content = readFileSync(filePath, 'utf-8')
-    ctx.body = {
-      readable: true,
-      type: mime,
-      name: upload.original_name,
-      content: content.slice(0, 50000),
-    }
+    const result = await extractUploadText(filePath, upload.original_name || upload.stored_name, mime)
+    ctx.body = { ...result, type: mime, name: upload.original_name }
   } catch {
     ctx.body = {
       readable: false,

@@ -744,6 +744,9 @@ export const useChatStore = defineStore('chat', () => {
           body: JSON.stringify({ id: message.id, role: message.role, content: serializeWithDiagrams(message), token_count: message.tokenCount, token_estimated: message.tokenEstimated === true, model: message.model, cost: message.cost, elapsed_ms: message.elapsedMs, attachments: serializeWithFlow(message) }),
         })
         if (!res.ok) throw new Error(`message_save_failed:${res.status}`)
+        const saved = typeof res.json === 'function' ? await res.json().catch(() => null) : null
+        const current = messages.value.get(sessionId)?.find(item => item.id === message.id)
+        if (current && typeof saved?.branchRevision === 'string') current.branchRevision = saved.branchRevision
         const remaining = (unsavedMessages.value.get(sessionId) || []).filter(id => id !== message.id)
         if (remaining.length) unsavedMessages.value.set(sessionId, remaining)
         else unsavedMessages.value.delete(sessionId)
@@ -755,10 +758,10 @@ export const useChatStore = defineStore('chat', () => {
     })
   }
 
-  async function deleteStoredMessage(sessionId: string, messageId: string): Promise<void> {
+  async function deleteStoredMessage(sessionId: string, messageId: string, allowMissing = false): Promise<void> {
     await enqueueMessageOperation(sessionId, async () => {
       const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}`, { method: 'DELETE' })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok && !(allowMissing && res.status === 404)) throw new Error(`HTTP ${res.status}`)
       removeMessage(sessionId, messageId)
     })
   }
@@ -770,6 +773,43 @@ export const useChatStore = defineStore('chat', () => {
       const list = messages.value.get(sessionId) || []
       const index = list.findIndex(m => m.id === fromMessageId)
       if (index >= 0) for (const message of list.slice(index)) removeMessage(sessionId, message.id)
+    })
+  }
+
+  async function replaceStoredBranch(sessionId: string, fromId: string, expectedTailId: string, message: ChatMessage): Promise<void> {
+    await enqueueMessageOperation(sessionId, async () => {
+      const list = messages.value.get(sessionId) || []
+      const index = list.findIndex(item => item.id === fromId)
+      if (index < 0 || list.at(-1)?.id !== expectedTailId || (unsavedMessages.value.get(sessionId) || []).length) throw new Error('branch_changed')
+      const expectedRevisions = list.slice(index).map(item => item.branchRevision)
+      if (expectedRevisions.some(revision => !revision)) throw new Error('branch_revision_missing')
+      const content = serializeWithDiagrams(message)
+      let response: Response
+      try {
+        response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages/replace-branch`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fromId, expectedTailId, expectedIds: list.slice(index).map(item => item.id), expectedRevisions, message: { id: message.id, content, attachments: serializeWithFlow(message) } }),
+        })
+        if (!response.ok) throw new Error(`branch_replace_failed:${response.status}`)
+      } catch (error) {
+        // A lost response can follow a successful commit. Probe by the unique new ID;
+        // never retry the mutation or assume that an absent row means it cannot commit later.
+        if (!(error instanceof Error) || !/^branch_replace_failed:4\d\d$/.test(error.message)) {
+          try {
+            const check = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
+            const data = check.ok ? await check.json() : null
+            if (Array.isArray(data?.messages) && data.messages.some((row: any) => row.id === message.id && row.role === 'user' && row.content === content && typeof row.branchRevision === 'string')) {
+              await loadMessages(sessionId)
+              if (messages.value.get(sessionId)?.at(-1)?.id === message.id) return
+            }
+          } catch { /* The outcome is still unknown; leave the local branch untouched. */ }
+        }
+        throw error
+      }
+      const result = await response.json().catch(() => null)
+      if (typeof result?.branchRevision === 'string') message.branchRevision = result.branchRevision
+      if (messages.value.get(sessionId) === list && list.at(-1)?.id === expectedTailId) messages.value.set(sessionId, [...list.slice(0, index), message])
+      else await loadMessages(sessionId)
     })
   }
 
@@ -840,6 +880,7 @@ export const useChatStore = defineStore('chat', () => {
     persistMessageById,
     deleteStoredMessage,
     truncateStoredMessages,
+    replaceStoredBranch,
     setLoading,
   }
 })

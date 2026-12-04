@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import Koa from 'koa'
 import request from 'supertest'
+import ExcelJS from 'exceljs'
 
 const state = vi.hoisted(() => ({ db: null as any }))
 vi.mock('../services/database', () => ({ getDB: () => state.db }))
@@ -27,6 +28,28 @@ beforeEach(() => {
 afterAll(() => { state.db?.close(); rmSync(dir, { recursive: true, force: true }) })
 
 describe('upload persistence', () => {
+  it('returns extracted content for a newly uploaded document', async () => {
+    const uploaded = await request(app.callback()).post('/api/upload').attach('files', Buffer.from('TEXT_MARKER_42'), 'note.txt')
+    expect(uploaded.status).toBe(201)
+    const response = await request(app.callback()).get(`/api/upload/read/${uploaded.body.files[0].id}`)
+    expect(response.body).toMatchObject({ readable: true, content: 'TEXT_MARKER_42', truncated: false })
+  })
+  it('reads a CSV uploaded with a generic content type', async () => {
+    const uploaded = await request(app.callback()).post('/api/upload').attach('files', Buffer.from('name,amount\nAlice,42'), { filename: 'data.csv', contentType: 'application/octet-stream' })
+    expect(uploaded.status).toBe(201)
+    const response = await request(app.callback()).get(`/api/upload/read/${uploaded.body.files[0].id}`)
+    expect(response.body).toMatchObject({ readable: true, content: 'name,amount\nAlice,42' })
+  })
+  it('uploads and extracts an actual spreadsheet through the public routes', async () => {
+    const workbook = new ExcelJS.Workbook()
+    workbook.addWorksheet('Data').addRow(['Revenue', 123])
+    const bytes = Buffer.from(await workbook.xlsx.writeBuffer())
+    const uploaded = await request(app.callback()).post('/api/upload').attach('files', bytes, 'sheet.xlsx')
+    expect(uploaded.status).toBe(201)
+    const response = await request(app.callback()).get(`/api/upload/read/${uploaded.body.files[0].id}`)
+    expect(response.body.readable).toBe(true)
+    expect(response.body.content).toContain('Revenue\t123')
+  })
   it('explains the per-file size limit and removes the partial file', async () => {
     const res = await request(app.callback()).post('/api/upload').attach('files', Buffer.alloc(20 * 1024 * 1024 + 1), 'large.txt')
     expect(res.status).toBe(413)

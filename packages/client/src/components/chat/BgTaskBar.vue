@@ -166,6 +166,7 @@ function markHandled(id: string) {
 function detectFinished(next: BgTaskView[]) {
   const prev = new Map(tasks.value.map((x) => [x.id, x.status]))
   for (const t of next) {
+    if (!chatStore.currentSessionId || t.sessionId !== chatStore.currentSessionId) continue
     if (prev.get(t.id) !== 'running') continue
     if (t.status === 'running' || t.status === 'cancelled') continue
     if (handled.has(t.id)) continue
@@ -180,6 +181,7 @@ async function refresh() {
     const res = await fetch(`/api/bg-tasks?sessionId=${encodeURIComponent(sid)}`)
     if (!res.ok) return
     const j: any = await res.json()
+    if (sid !== (chatStore.currentSessionId || '')) return
     const next: BgTaskView[] = Array.isArray(j?.tasks) ? j.tasks : []
     detectFinished(next)
     tasks.value = next
@@ -214,7 +216,7 @@ function start() {
     es.addEventListener('bg_task', (ev: MessageEvent) => {
       try {
         const task = JSON.parse(ev.data) as BgTaskView
-        if (task.status !== 'cancelled' && !handled.has(task.id)) {
+        if (chatStore.currentSessionId && task.sessionId === chatStore.currentSessionId && task.status !== 'cancelled' && !handled.has(task.id)) {
           markHandled(task.id)
           emit('done', task)
         }

@@ -5,6 +5,11 @@ import { getDB } from '../services/database'
 import { upsertWorkspace } from './workspace'
 import { readSession, isSignedIn } from '../services/account-store'
 import { importCloudSession } from '../services/session-import'
+import { createHash } from 'node:crypto'
+
+function branchRevision(message: { role: string; content: string; attachments: string | null }): string {
+  return createHash('sha256').update(JSON.stringify([message.role, message.content, message.attachments])).digest('hex')
+}
 
 export const sessionRouter = new Router({ prefix: '/api/sessions' })
 /** Cross-session artifact listing, mounted at /api/artifacts. */
@@ -53,6 +58,7 @@ sessionRouter.get('/:id', (ctx: Context) => {
     .all(ctx.params.id) as Array<any>
   // Parse attachments JSON for each message
   for (const msg of messages) {
+    msg.branchRevision = branchRevision(msg)
     if (msg.attachments) {
       try {
         msg.attachments = JSON.parse(msg.attachments)
@@ -309,6 +315,32 @@ sessionRouter.delete('/:id/messages', (ctx: Context) => {
   ctx.body = { success: true }
 })
 
+// Replace a conversation branch and insert its new user message atomically.
+sessionRouter.post('/:id/messages/replace-branch', (ctx: Context) => {
+  const db = getDB(), sessionId = ctx.params.id
+  const body = ctx.request.body as { fromId?: unknown; expectedTailId?: unknown; expectedIds?: unknown; expectedRevisions?: unknown; message?: { id?: unknown; content?: unknown; attachments?: unknown } } | undefined
+  const msg = body?.message
+  if (typeof body?.fromId !== 'string' || !body.fromId || typeof body.expectedTailId !== 'string' || !body.expectedTailId || !Array.isArray(body.expectedIds) || !body.expectedIds.length || !body.expectedIds.every((id: unknown) => typeof id === 'string' && !!id) || body.expectedIds[0] !== body.fromId || body.expectedIds.at(-1) !== body.expectedTailId || !Array.isArray(body.expectedRevisions) || body.expectedRevisions.length !== body.expectedIds.length || !body.expectedRevisions.every((rev: unknown) => typeof rev === 'string' && /^[a-f0-9]{64}$/.test(rev)) || typeof msg?.id !== 'string' || !msg.id || typeof msg.content !== 'string' || (msg.attachments !== undefined && !Array.isArray(msg.attachments))) {
+    ctx.status = 400; ctx.body = { error: 'invalid_branch_replacement' }; return
+  }
+  const replacementId = msg.id, content = msg.content, attachments = msg.attachments as Array<{ id?: unknown }> | undefined, expectedIds = body.expectedIds as string[], expectedRevisions = body.expectedRevisions as string[]
+  const result = db.transaction(() => {
+    const target = db.prepare('SELECT created_at, rowid AS message_order FROM messages WHERE id = ? AND session_id = ?').get(body.fromId, sessionId) as { created_at: string; message_order: number } | undefined
+    const tail = db.prepare('SELECT id FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(sessionId) as { id: string } | undefined
+    if (!target || tail?.id !== body.expectedTailId || db.prepare('SELECT 1 FROM messages WHERE id = ?').get(replacementId)) return false
+    const current = db.prepare('SELECT id, role, content, attachments FROM messages WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND rowid >= ?)) ORDER BY created_at, rowid').all(sessionId, target.created_at, target.created_at, target.message_order) as Array<{ id: string; role: string; content: string; attachments: string | null }>
+    if (current.length !== expectedIds.length || current.some((row, i) => row.id !== expectedIds[i] || branchRevision(row) !== expectedRevisions[i])) return false
+    db.prepare('DELETE FROM messages WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND rowid >= ?))').run(sessionId, target.created_at, target.created_at, target.message_order)
+    db.prepare('INSERT INTO messages (id, session_id, role, content, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(replacementId, sessionId, 'user', content, attachments?.length ? JSON.stringify(attachments) : null, target.created_at)
+    db.prepare("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?").run(sessionId)
+    const bind = db.prepare("UPDATE uploads SET session_id = ? WHERE id = ? AND (session_id IS NULL OR session_id = '')")
+    for (const file of attachments || []) if (typeof file?.id === 'string') bind.run(sessionId, file.id)
+    return true
+  })()
+  if (!result) { ctx.status = 409; ctx.body = { error: 'branch_changed' }; return }
+  ctx.status = 201; ctx.body = { id: replacementId, branchRevision: branchRevision({ role: 'user', content, attachments: attachments?.length ? JSON.stringify(attachments) : null }) }
+})
+
 // 消息反馈（点赞/点踩持久化）：feedback = 'up' | 'down' | null（取消）
 sessionRouter.post('/messages/:msgId/feedback', (ctx: Context) => {
   const { feedback } = (ctx.request.body as any) || {}
@@ -398,6 +430,7 @@ sessionRouter.post('/:id/messages', (ctx: Context) => {
   }
   })()
 
-  ctx.body = { id, ...body }
+  const saved = db.prepare('SELECT role, content, attachments FROM messages WHERE id = ? AND session_id = ?').get(id, ctx.params.id) as { role: string; content: string; attachments: string | null }
+  ctx.body = { id, ...body, branchRevision: branchRevision(saved) }
   ctx.status = 201
 })

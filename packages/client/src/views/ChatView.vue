@@ -102,7 +102,7 @@
       </div>
     </div>
 
-    <ChatStatusNotices :sending="sendPreparing" :unsaved="!!(chatStore.currentSessionId && chatStore.unsavedMessages.get(chatStore.currentSessionId)?.length)" :history-state="chatStore.currentSessionId ? chatStore.messageLoadState.get(chatStore.currentSessionId) : undefined" @retry-save="chatStore.currentSessionId && chatStore.retryUnsavedMessages(chatStore.currentSessionId)" @retry-history="chatStore.currentSessionId && chatStore.loadMessages(chatStore.currentSessionId)" />
+    <ChatStatusNotices :sending="sendPreparing" :uploading="uploadingCurrent" :unsaved="!!(chatStore.currentSessionId && chatStore.unsavedMessages.get(chatStore.currentSessionId)?.length)" :document-warning="!!chatStore.currentSessionId && documentWarnings.has(documentWarningKey(accountStore.accountId, chatStore.currentSessionId))" :branch-warning="chatStore.currentSessionId ? branchWarnings.get(documentWarningKey(accountStore.accountId, chatStore.currentSessionId)) : undefined" :history-state="chatStore.currentSessionId ? chatStore.messageLoadState.get(chatStore.currentSessionId) : undefined" @dismiss-branch-warning="chatStore.currentSessionId && branchWarnings.delete(documentWarningKey(accountStore.accountId, chatStore.currentSessionId))" @dismiss-document-warning="chatStore.currentSessionId && documentWarnings.delete(documentWarningKey(accountStore.accountId, chatStore.currentSessionId))" @retry-save="chatStore.currentSessionId && chatStore.retryUnsavedMessages(chatStore.currentSessionId)" @retry-history="chatStore.currentSessionId && chatStore.loadMessages(chatStore.currentSessionId)" />
     <!-- Messages -->
     <div class="messages-area" ref="messagesRef" @scroll="onScroll" @click="closeMsgMenu">
       <!-- 错误横幅（对齐主流实现 ErrorBanner：任务出错浮顶部，可复制错误报告/重试，替代一闪而过的小弹条） -->
@@ -184,7 +184,7 @@
                 <button class="wc-icon-btn" :class="{ listening: isListening }" :title="isListening ? $t('chat.wcVoiceStop') : $t('chat.wcVoice')" @click="toggleVoice">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>
                 </button>
-                <button class="wc-send" :disabled="!canSend || sendPreparing" :title="sendPreparing ? $t('chat.sendingMessage') : (appStore.hasApiKey ? $t('chat.send') : $t('chat.sendConfigFirst'))" @click="handleSend">
+                <button class="wc-send" :disabled="!canSend || sendPreparing || uploadingCurrent" :title="sendPreparing ? $t('chat.sendingMessage') : (appStore.hasApiKey ? $t('chat.send') : $t('chat.sendConfigFirst'))" @click="handleSend">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                 </button>
               </div>
@@ -369,10 +369,12 @@
               :live="compareLive"
               :live-reco="compareLiveReco"
               :live-finished="compareLiveFinished"
+              @quote="result => quoteCompareResult(msg.id, result)"
             />
             <CompareResult
               v-else-if="msg.role === 'assistant' && isCompareContent(msg.content)"
               :data="parseCompareContent(msg.content)"
+              @quote="result => quoteCompareResult(msg.id, result)"
             />
             <DeliverySummary :msg="msg" />
 
@@ -579,6 +581,7 @@
            执行状态统一由两处承载：消息流内 PSL（动作级）+ 顶栏 PlanCapsule（任务级）。
            aiStatus 的赋值链路保留未删（数据流零改动，后续若需恢复渲染有现成数据）。 -->
       <div class="composer-card">
+        <EditMessageAttachments v-if="editingMessageId" :files="editOriginalFiles" @cancel="cancelMessageEdit" @remove="id => editOriginalFiles = editOriginalFiles.filter(file => file.id !== id)" />
         <!-- 文件预览列表（上传后但发送前） -->
         <div v-if="uploadedFiles.length > 0" class="file-preview-list">
           <div v-for="(file, idx) in uploadedFiles" :key="file.id || idx" class="file-preview-item">
@@ -659,7 +662,6 @@
           <input
             type="file"
             multiple
-            :disabled="chatStore.isLoading"
             @change="handleFileSelect"
             hidden
             ref="fileInputRef"
@@ -668,7 +670,6 @@
             type="file"
             multiple
             accept="image/*"
-            :disabled="chatStore.isLoading"
             @change="handleFileSelect"
             hidden
             ref="imageInputRef"
@@ -771,7 +772,7 @@
           <!-- 发送/停止一体（对齐主流实现：发送按钮在控制行最右，语音紧挨其左） -->
           <n-button
             :type="chatStore.isLoading ? 'error' : 'primary'"
-            :disabled="(!canSend || sendPreparing) && !chatStore.isLoading"
+            :disabled="(!canSend || sendPreparing || uploadingCurrent) && !chatStore.isLoading"
             :loading="sendPreparing"
             @click="chatStore.isLoading ? stopGeneration() : handleSend()"
             class="send-button"
@@ -878,12 +879,15 @@ import { formatArtifactTime as formatArtifactTimeRaw } from '@/utils/artifact-ki
 import { useInputHistory } from '@/composables/useInputHistory'
 import { isComposingKey } from '@/utils/keyboard'
 import ChatStatusNotices from '@/components/chat/ChatStatusNotices.vue'
+import EditMessageAttachments from '@/components/chat/EditMessageAttachments.vue'
 import DeliverySummary from '@/components/chat/DeliverySummary.vue'
 import ConversationShareMenu from '@/components/chat/ConversationShareMenu.vue'
-import { isCompareContent, parseCompareContent } from '@/utils/compare-content'
+import { isCompareContent, parseCompareContent, compareContentForContext } from '@/utils/compare-content'
 import { useInputHeight } from '@/composables/useInputHeight'
 import { useSessionDrafts } from '@/composables/useSessionDrafts'
-import { useSessionQueue, shouldAutoSendQueue } from '@/composables/useSessionQueue'
+import { useSessionQueue, shouldAutoSendQueue, isQueueAttachment, selectQueueBatch, type PendingQueueItem } from '@/composables/useSessionQueue'
+import { documentHistoryContext } from '@/utils/document-context'
+import { replayAttachments } from '@/utils/replay-attachments'
 import { isUnsuccessfulAgentEvent, nextAgentEventSequence } from '@/utils/agent-event-outcome'
 import { createChatText, actorMeta } from '@/utils/chat-text'
 import { useQuote } from '@/composables/useQuote'
@@ -935,6 +939,13 @@ const planStore = usePlanStore()
 const appStore = useAppStore()
 const router = useRouter()
 const accountStore = useAccountStore()
+const documentWarnings = ref(new Set<string>())
+const branchWarnings = ref(new Map<string, 'conflict' | 'unknown'>())
+const documentWarningKey = (owner: string, session: string) => JSON.stringify([owner, session])
+function setDocumentWarning(owner: string, session: string, visible: boolean) {
+  const key = documentWarningKey(owner, session)
+  if (visible) documentWarnings.value.add(key); else documentWarnings.value.delete(key)
+}
 const dialog = useDialog()
 
 /**
@@ -1087,6 +1098,7 @@ const messagesRef = ref<HTMLElement>()
 const inputRef = ref()
 /** 正在编辑的用户消息 id（编辑态下回车提交 → submitEdit） */
 const editingMessageId = ref<string | null>(null)
+const editOriginalFiles = ref<Attachment[]>([])
 const fileInputRef = ref<HTMLInputElement>()
 /**
  * One abort controller per conversation. A single shared controller meant stopping
@@ -1095,6 +1107,7 @@ const fileInputRef = ref<HTMLInputElement>()
  * no entry, so it can start immediately.
  */
 const runControllers = new Map<string, AbortController>()
+const queuePreparingRuns = new Set<string>()
 /** The controller for the conversation on screen — what the stop button aborts. */
 const abortController = computed<AbortController | null>(() => {
   const sid = chatStore.currentSessionId
@@ -1263,7 +1276,7 @@ function confirmCompare() {
   comparePickerOpen.value = false
 }
 const uploadedFiles = ref<Attachment[]>([])
-const { addAttachments: addDraftAttachments, updateAttachment: updateDraftAttachment, consumeDraft } = useSessionDrafts(() => chatStore.currentSessionId, inputText, uploadedFiles)
+const { addAttachments: addDraftAttachments, updateAttachment: updateDraftAttachment, consumeDraft } = useSessionDrafts(() => chatStore.currentSessionId, inputText, uploadedFiles, () => accountStore.accountId)
 /** 当前会话已绑定的工作目录（欢迎页"工作文件夹"显示与弹窗初始定位用） */
 const currentWorkspaceDir = computed(() => chatStore.currentSession?.workspaceDir || wsCurrent.value)
 
@@ -1275,6 +1288,7 @@ function syncSessionUI() {
   planStore.clearPlan()
 }
 watch(() => chatStore.currentSessionId, syncSessionUI)
+watch(() => [chatStore.currentSessionId, accountStore.accountId], () => { editingMessageId.value = null; editOriginalFiles.value = [] })
 
 // ============ 会话产物（AI 生成的文件）→ composables/useArtifacts.ts ============
 // sessionArtifacts 仍以同一 ref 暴露：handleAgentEvent 的 file_write 分支会 unshift 进去。
@@ -1317,7 +1331,8 @@ const {
 })
 
 /** 待发送队列：AI 回复中发送的内容先排队，回复完成后自动发布 */
-const pendingQueue = useSessionQueue(() => chatStore.currentSessionId)
+const pendingQueue = useSessionQueue(() => chatStore.currentSessionId, () => accountStore.accountId)
+const queueMutations = new Set<string>()
 
 // ===== 输入触发管线（/ 与 @）→ composables/useInputTrigger.ts =====
 // currentSessionId 传 getter：currentSession 的声明在本块之后（L2047），直接传 ref 会撞 TDZ。
@@ -1344,23 +1359,38 @@ const {
 // messages 以 getter 传入：它的声明在本块之后，直接传 ref 会在 setup 阶段撞 TDZ。
 const {
   quoteRef, selQuoteMsgId, selQuoteVisible, selQuotePos,
-  quoteMessage, handleQuoteMouseUp, quoteSelection, focusInput, injectQuote,
+  quoteMessage, handleQuoteMouseUp, quoteSelection, focusInput, injectQuote, clearQuote,
 } = useQuote({ messages: () => messages.value, inputRef, t: (k: string) => t(k) })
-
-/** 编辑队列条目：内容回填输入框并出队（可修改后重新发送） */
-function editQueued(id: string) {
-  if (inputText.value.trim() || uploadedFiles.value.length) { nMessage.warning(t('chat.queueEditDraftFirst')); return }
-  const item = pendingQueue.value.find((q) => q.id === id)
-  if (!item) return
-  inputText.value = item.text
-  pendingQueue.value = pendingQueue.value.filter((q) => q.id !== id)
-  setTimeout(() => { inputRef.value?.focus?.() }, 0)
+watch(() => [chatStore.currentSessionId, accountStore.accountId], clearQuote)
+function quoteCompareResult(messageId: string, result: { label: string; text: string; partial: boolean }) {
+  const label = result.label || t('chat.roleAssistant')
+  quoteRef.value = { msgId: messageId, role: 'assistant', excerpt: `[${label}${result.partial ? ` · ${t('chat.comparePartialLabel')}` : ''}] ${result.text.trim()}`.slice(0, 500) }
+  focusInput()
 }
 
-/** 删除队列条目 */
-function deleteQueued(id: string) {
-  pendingQueue.value = pendingQueue.value.filter((q) => q.id !== id)
+/** Clean up a queued message that may already have reached the server. */
+async function changeQueued(id: string, edit: boolean) {
+  const sid = chatStore.currentSessionId, owner = accountStore.accountId
+  const item = pendingQueue.value.find(q => q.id === id)
+  if (!sid || !item || queueMutations.has(id) || !historyReady()) return
+  if (queuePreparingRuns.has(sid)) { nMessage.warning(t('chat.sendingMessage')); return }
+  if (edit && (inputText.value.trim() || uploadedFiles.value.length)) { nMessage.warning(t('chat.queueEditDraftFirst')); return }
+  queueMutations.add(id)
+  try {
+    if (chatStore.messages.get(sid)?.some(m => m.id === id)) await chatStore.deleteStoredMessage(sid, id, true)
+    if (edit) {
+      if (chatStore.currentSessionId !== sid || accountStore.accountId !== owner || inputText.value.trim() || uploadedFiles.value.length) return
+      inputText.value = item.text
+      uploadedFiles.value = item.attachments ? [...item.attachments] : []
+      if (item.attachmentError) nMessage.warning(t('chat.queueAttachmentInvalid'))
+      setTimeout(() => { inputRef.value?.focus?.() }, 0)
+    }
+    pendingQueue.removeForSession(sid, owner, [id])
+  } catch (err: any) { nMessage.error(t('chat.deleteFail') + ': ' + (err?.message || '')) }
+  finally { queueMutations.delete(id) }
 }
+function editQueued(id: string) { void changeQueued(id, true) }
+function deleteQueued(id: string) { void changeQueued(id, false) }
 
 function historyReady(): boolean {
   const sid = chatStore.currentSessionId
@@ -1372,12 +1402,13 @@ function historyReady(): boolean {
 
 function sendPendingQueue() {
   if (branchChanging || sendPreparing.value || chatStore.isLoading || !historyReady()) return
-  void sendQueued(pendingQueue.value.splice(0).map(q => q.text))
+  void sendQueued([...pendingQueue.value])
 }
 
 /** 停止当前 AI 回复，保留队列待用户确认。 */
 function stopGeneration() {
   const sid = activeRunSessionId.value
+  if (sid && queuePreparingRuns.has(sid)) { runControllers.get(sid)?.abort(); return }
   const msgs = sid ? (chatStore.messages.get(sid) || []) : []
   // A3：取消落成消息级事实（标记 isAborted + 在跑工具置 cancelled）；判据与边界在 utils/turn-abort.ts
   markTurnAborted(msgs, Date.now(), t('chat.stopRequestedNotice'))
@@ -1440,13 +1471,12 @@ watch(() => chatStore.isLoading, (loading) => {
 // SSE 数据可能一次性到达（本地回环/代理合并），统一 tick 按非对称 EMA 平滑揭示
 // （40ms / 1-4 字符 ≈ 25-100 字符/秒 匀速），正文与思考共用；可多实例（幽灵模式复用）。
 // =================================================================
-import { createChatStream, type ChatStream } from '@/stores/chat-stream'
+import { createChatStreamRegistry } from '@/stores/chat-stream-registry'
 import { DEFAULT_TYPING_CONFIG, advanceReveal, createTypewriterState } from '@/utils/typewriter'
 import { reconcileAnswerText } from '@/utils/flow-reconcile'
-let stream: ChatStream | null = null
-let streamTarget: ChatMessage | null = null
-/** 2026-08-29 超级协作平台：config 事件下发的发言人标识，等待应用到当前 assistant 消息 */
-let pendingActor: string | undefined
+const streams = createChatStreamRegistry()
+/** A speaker belongs to its own message, even when conversations overlap. */
+const pendingActors = new Map<string, string>()
 
 function lastFlowNodeOf<T extends ChatFlowNode['kind']>(
   msg: ChatMessage,
@@ -1476,19 +1506,16 @@ function toggleMsgFold(msg: ChatMessage) {
 
 /** 绑定流实例（sendAgentMessage 创建 assistantMsg 后调用） */
 function bindStream(msg: ChatMessage) {
-  stream?.finish()
-  stream = createChatStream(msg, { thinkingMessage: t('chat.thinking') })
-  streamTarget = msg
+  streams.bind(msg, t('chat.thinking'))
 }
 
 /** 流结束/内容收尾时强制清空残留 pending（不等限速，保证内容完整）。
  *  返回 Promise：在打字机把缓冲真正写进 flow 之后 resolve —— 调用方若随后要基于 flow
  *  写 `msg.content`（如失败分支），必须等它，否则会拿到半截文本。 */
-function flushAllPending(): Promise<void> {
-  const p = stream ? stream.finish() : Promise.resolve()
-  stream = null
-  streamTarget = null
-  return p
+function flushAllPending(msg: ChatMessage): Promise<void> {
+  const stream = streams.take(msg.id)
+  pendingActors.delete(msg.id)
+  return stream ? stream.finish() : Promise.resolve()
 }
 
 // =================================================================
@@ -1580,6 +1607,7 @@ function markEnd(msg: ChatMessage) {
 
 /** 标记该消息所有 thinking 节点为完成（思考结束 → 工具/正文/收尾） */
 function markAllThinkingDone(msg: ChatMessage) {
+  const stream = streams.get(msg.id)
   if (stream && stream.target === msg) stream.markThinkingDone()
   else if (msg.flow) for (const n of msg.flow) if (n.kind === 'thinking') n.completed = true
 }
@@ -1637,11 +1665,12 @@ const noKeyBannerDismissed = ref(false)
 const showNoKeyBanner = computed(() => !appStore.hasApiKey && !noKeyBannerDismissed.value)
 
 // ---- 文件上传处理（抽到 composables/useAttachments；uploadedFiles 本体仍留组件内，发送管线要读它）----
-const { handleFileSelect, removeFile, openAttachment } = useAttachments({
+const { uploadingCurrent, handleFileSelect, removeFile, openAttachment } = useAttachments({
   uploadedFiles,
   addAttachments: addDraftAttachments,
   updateAttachment: updateDraftAttachment,
   sessionId: () => chatStore.currentSession?.id,
+  accountId: () => accountStore.accountId,
   fileInputRef,
   t: (k: string, params?: Record<string, unknown>) => (params ? t(k, params) : t(k)),
   onError: (msg: string) => nMessage.error(msg),
@@ -1720,15 +1749,19 @@ async function deleteMessage(msg: ChatMessage) {
   openMsgMenuId.value = null
   const session = chatStore.currentSession
   if (!session) return
+  const queued = pendingQueue.value.some(item => item.id === msg.id), owner = accountStore.accountId
+  if (queued && (queuePreparingRuns.has(session.id) || queueMutations.has(msg.id))) { nMessage.warning(t('chat.sendingMessage')); return }
   const key = `${session.id}:${msg.id}`
   if (deletingMessageIds.has(key)) return
   deletingMessageIds.add(key)
+  if (queued) queueMutations.add(msg.id)
   const pending = nMessage.loading(t('chat.deletingMessage'), { duration: 0 })
   try {
-    await chatStore.deleteStoredMessage(session.id, msg.id)
+    await chatStore.deleteStoredMessage(session.id, msg.id, queued)
+    if (queued) pendingQueue.removeForSession(session.id, owner, [msg.id])
   } catch (err: any) {
     nMessage.error(t('chat.deleteFail') + ': ' + err.message)
-  } finally { pending.destroy(); deletingMessageIds.delete(key) }
+  } finally { pending.destroy(); deletingMessageIds.delete(key); if (queued) queueMutations.delete(msg.id) }
 }
 
 /** 点赞/点踩已删除（2026-09-26：messages.feedback 字段全后端零读取，dead data；
@@ -1779,33 +1812,27 @@ const { answerQuestionFromFloating, skipQuestion } = useAskQuestion({
 /** 编辑：回填输入框，替换原消息重发 */
 function startEditMessage(msg: ChatMessage) {
   if (sendPreparing.value || branchChanging) return
+  if (inputText.value.trim() || uploadedFiles.value.length) { nMessage.warning(t('chat.editDraftFirst')); return }
+  const files = replayAttachments(attachmentList(msg))
+  if (!files) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
+  editOriginalFiles.value = files
   editingMessageId.value = msg.id
   inputText.value = textOf(msg.content)
   inputRef.value?.focus()
 }
+function cancelMessageEdit() { editingMessageId.value = null; editOriginalFiles.value = []; inputText.value = '' }
 
 /** 重发：原消息内容直接重发（复用 doSend 链路） */
 function resendMessage(msg: ChatMessage) {
   if (!historyReady()) return
   const text = textOf(msg.content)
   if (!text.trim()) return
-  void doSend(text.trim(), [])
+  const files = replayAttachments(attachmentList(msg))
+  if (!files) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
+  void doSend(text.trim(), files)
 }
 
-/** 作废分支：删除指定消息及其之后所有消息（编辑/重生成时旧分支作废，对齐 GPT regenerate 分支语义） */
 let branchChanging = false
-async function truncateMessages(fromMsgId: string) {
-  if (branchChanging || sendPreparing.value || chatStore.isLoading) return false
-  const session = chatStore.currentSession
-  if (!session) return false
-  branchChanging = true
-  try {
-  try {
-    await chatStore.truncateStoredMessages(session.id, fromMsgId)
-  } catch (err: any) { nMessage.error(t('chat.deleteFail') + ': ' + (err?.message || '')); return false }
-  return chatStore.currentSessionId === session.id
-  } finally { branchChanging = false }
-}
 
 /** AI 消息重新生成：定位其前置用户消息 → 作废旧分支 → 重发该用户消息 */
 async function regenerateMessage(aiMsg: ChatMessage) {
@@ -1824,9 +1851,11 @@ async function regenerateMessage(aiMsg: ChatMessage) {
   const text = textOf(userMsg.content)
   if (!text.trim()) return
   // 附件重放（图片/文档）
-  const atts = attachmentList(userMsg)
-  if (!await truncateMessages(userMsg.id)) return
-  await doSend(text.trim(), atts)
+  const atts = replayAttachments(attachmentList(userMsg))
+  if (!atts) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
+  const laterCount = msgs.length - idx - 1
+  if (laterCount > 0 && !window.confirm(t('chat.replaceLaterMessages', { n: laterCount }))) return
+  await doSend(text.trim(), atts, { fromId: userMsg.id, expectedTailId: msgs[msgs.length - 1].id })
 }
 
 /** 编辑完成后提交：作废旧分支（原消息及之后全部删除）+ 发新内容 */
@@ -1837,10 +1866,15 @@ async function submitEdit() {
   if (!session) return
   const text = inputText.value.trim()
   if (!text) return
-  if (!await truncateMessages(id)) return
-  editingMessageId.value = null
-  if (inputText.value.trim() === text) inputText.value = ''
-  await doSend(text, [])
+  const original = chatStore.currentMessages.find(message => message.id === id)
+  if (!original) return
+  const files = replayAttachments(editOriginalFiles.value, uploadedFiles.value)
+  if (!files) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
+  const laterCount = chatStore.currentMessages.length - chatStore.currentMessages.indexOf(original) - 1
+  if (laterCount > 1 && !window.confirm(t('chat.replaceLaterMessages', { n: laterCount }))) return
+  const tail = chatStore.currentMessages.at(-1)
+  if (!tail) return
+  await doSend(text, files, { fromId: id, expectedTailId: tail.id, onCommitted: () => { editingMessageId.value = null; editOriginalFiles.value = [] } })
 }
 
 /** 更多菜单开关 */
@@ -1922,17 +1956,15 @@ const {
 const { onBgTaskDone } = useBgTaskResume({
   isLoading: () => chatStore.isLoading,
   currentSessionId: () => chatStore.currentSessionId,
-  send: async (assistantMsg, _msgs, bgResume) => {
-    await sendAgentMessage(assistantMsg, messages.value
-      .filter((m) => m.id !== assistantMsg.id)
-      .slice(-HISTORY_WINDOW)
-      .map((m) => buildAPIMessage(m)), undefined, chatStore.currentSessionId || undefined, undefined, bgResume)
+  send: async (assistantMsg, _msgs, bgResume, sid) => {
+    const owner = accountStore.accountId
+    const history = await prepareApiHistory(sid, assistantMsg.id, owner, runControllers.get(sid)?.signal)
+    await sendAgentMessage(assistantMsg, history, undefined, sid, undefined, bgResume)
   },
   addMessage: (sid, msg) => chatStore.addMessage(sid, msg),
-  setLoading: (v) => chatStore.setLoading(v),
-  setAbort: (c) => {
-    const sid = chatStore.currentSessionId
-    if (!sid) return
+  persistMessage: (sid, id) => chatStore.persistMessageById(sid, id),
+  setLoading: (sid, v) => chatStore.setLoading(v, sid),
+  setAbort: (sid, c) => {
     if (c) runControllers.set(sid, c)
     else runControllers.delete(sid)
   },
@@ -2011,6 +2043,9 @@ watch(() => chatStore.pendingMessage, (msg) => {
 
 /** 幽灵建议自动发送：建议作为用户消息发起 Agent 执行 */
 async function sendGhostMessage(suggestion: string) {
+  if (blocksSend(accountStore.signedIn)) { promptSignIn(); return }
+  if (!ensureApiKey()) return
+  const owner = accountStore.accountId
   if (chatStore.isLoading) {
     chatStore.pendingMessage = suggestion
     return
@@ -2027,6 +2062,8 @@ async function sendGhostMessage(suggestion: string) {
     createdAt: new Date().toISOString(),
   }
   await chatStore.addMessage(session.id, userMsg)
+  if (accountStore.accountId !== owner) { nMessage.warning(t('chat.accountChangedDuringSend')); return }
+  if (chatStore.unsavedMessages.get(session.id)?.includes(userMsg.id) || !chatStore.messages.get(session.id)?.some(m => m.id === userMsg.id)) { nMessage.warning(t('chat.messageNotRun'), { duration: 10000 }); return }
 
   const assistantMsg: ChatMessage = {
     id: crypto.randomUUID(),
@@ -2036,13 +2073,12 @@ async function sendGhostMessage(suggestion: string) {
     flow: [],
   }
   chatStore.addMessage(session.id, assistantMsg)
-  chatStore.setLoading(true)
   beginRun(session.id)
   try {
     await sendAgentMessage(assistantMsg, [{ role: 'user', content: suggestion }], undefined, session?.id)
   } catch (err: any) {
     if (err.name !== 'AbortError') {
-      const cur = messages.value.find((m) => m.id === assistantMsg.id)
+      const cur = chatStore.messages.get(session.id)?.find((m) => m.id === assistantMsg.id)
       if (cur) cur.content = `❌ ${t('chat.execFail', { msg: err.message || t('chat.unknownError') })}`
     }
   } finally {
@@ -2080,13 +2116,12 @@ async function resumeFromCheckpoint(ckptId: string) {
     flow: [],
   }
   chatStore.addMessage(session.id, assistantMsg)
-  chatStore.setLoading(true)
   beginRun(session.id)
   try {
     await sendAgentMessage(assistantMsg, [], ckptId, session?.id)
   } catch (err: any) {
     if (err.name !== 'AbortError') {
-      const cur = messages.value.find((m) => m.id === assistantMsg.id)
+      const cur = chatStore.messages.get(session.id)?.find((m) => m.id === assistantMsg.id)
       if (cur) cur.content = `❌ ${t('chat.resumeFail', { msg: err.message || t('chat.unknownError') })}`
     }
   } finally {
@@ -2129,15 +2164,16 @@ function attachmentList(m: ChatMessage): any[] {
  * 图片附件作为文本引用附在消息中
  */
 function buildAPIMessage(m: ChatMessage) {
-  const atts = attachmentList(m)
+  const atts = attachmentList(m).filter(a => a && typeof a.type === 'string' && typeof a.name === 'string')
   const images = atts.filter(a => a.type.startsWith('image/'))
   const docs = atts.filter(a => !a.type.startsWith('image/'))
+  const body = m.role === 'assistant' ? (compareContentForContext(m.content) ?? textOf(m.content)) : textOf(m.content)
 
   if (images.length === 0 && docs.length === 0) {
-    return { role: m.role, content: textOf(m.content) }
+    return { role: m.role, content: body }
   }
 
-  let content = textOf(m.content)
+  let content = body
   if (images.length > 0) {
     const imgNames = images.map(i => i.name).join(', ')
     content += `\n\n[${t('chat.imagesUploaded', { n: images.length, names: imgNames })}]`
@@ -2160,6 +2196,14 @@ function buildAPIMessage(m: ChatMessage) {
 // 消息历史滑动窗口：只发最近 N 条给模型（主流实现 contextWindow 同思路，控制长会话 prompt 膨胀）
 const HISTORY_WINDOW = 40
 
+async function prepareApiHistory(sessionId: string, assistantId: string, owner: string, signal?: AbortSignal) {
+  const history = (chatStore.messages.get(sessionId) || []).filter(m => m.id !== assistantId).slice(-HISTORY_WINDOW)
+  const docs = await documentHistoryContext(history.filter(m => m.role === 'user').map(m => ({ id: m.id, files: attachmentList(m) })), signal)
+  if (signal?.aborted || accountStore.accountId !== owner) throw new DOMException('Aborted', 'AbortError')
+  setDocumentWarning(owner, sessionId, docs.unavailable)
+  return history.map(m => { const message = buildAPIMessage(m), context = docs.contexts.get(m.id); return context ? { ...message, content: message.content + context.text + (context.unavailable ? `\n[${t('chat.docsContentUnavailable')}]` : '') } : message })
+}
+
 /** 未配置 API Key 时拦截发送：跳转模型页 + 轻提示（发送按钮 title 也提示"先配置模型"） */
 function ensureApiKey(): boolean {
   if (appStore.hasApiKey) return true
@@ -2176,6 +2220,7 @@ function onWelcomeEnter(event: KeyboardEvent) {
 
 async function handleSend() {
   if (sendPreparing.value || branchChanging) return
+  if (uploadingCurrent.value) { nMessage.warning(t('chat.uploadInProgress')); return }
   if (!historyReady()) return
   // No account → say so here instead of sending a request that must fail with 401.
   if (blocksSend(accountStore.signedIn)) { promptSignIn(); return }
@@ -2206,15 +2251,16 @@ async function handleSend() {
     return
   }
 
-  // AI 正在回复 → 文本进入待发送队列（回复完成后自动发布）；附件暂不支持排队
+  // AI 正在回复 → 内容进入待发送队列（回复完成后自动发布）
   if (chatStore.isLoading) {
     if (!chatStore.currentSessionId) { nMessage.warning(t('chat.queueChooseSession')); return }
-    if (files.length > 0) {
-      nMessage.warning(t('chat.queueFileBusy'))
-      return
-    }
-    pendingQueue.value.push({ id: crypto.randomUUID(), text })
+    if (files.length && (compareMode.value || !agentMode.value)) { nMessage.warning(t('chat.queueAttachmentsAgentOnly')); return }
+    if (files.some(file => !isQueueAttachment(file))) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
+    pendingQueue.value.push({ id: crypto.randomUUID(), text: quoteRef.value ? injectQuote(text) : text, ...(files.length ? { attachments: files } : {}) })
+    if (!pendingQueue.isDurable()) nMessage.warning(t('chat.queueOnlyInMemory'))
     inputText.value = ''
+    uploadedFiles.value = []
+    clearQuote()
     return
   }
 
@@ -2223,9 +2269,11 @@ async function handleSend() {
 
 let sendInProgress = false
 /** 真正发起一次发送（单条用户消息） */
-async function doSend(text: string, files: Attachment[]) {
-  if (branchChanging || sendInProgress || chatStore.isLoading) return
+async function doSend(text: string, files: Attachment[], branch?: { fromId: string; expectedTailId: string; onCommitted?: () => void }) {
+  if (branchChanging || chatStore.isLoading) return
+  if (sendInProgress) { nMessage.warning(t('chat.otherSessionBusy')); return }
   sendInProgress = true
+  const owner = accountStore.accountId
   sendPreparing.value = true
   try {
   // 新消息发送 → 重置横栏任务胶囊（旧计划"完成"态不再悬挂，等新 plan_update；history 保留在弹窗）
@@ -2256,10 +2304,18 @@ async function doSend(text: string, files: Attachment[]) {
     createdAt: new Date().toISOString(),
     attachments: files.length > 0 ? files : undefined,
   }
-  await chatStore.addMessage(session.id, userMsg)
-  if (startedFromWelcome && !chatStore.unsavedMessages.get(session.id)?.includes(userMsg.id)) {
-    consumeDraft(null, text, files)
-  }
+  if (branch) {
+    branchChanging = true
+    try { await chatStore.replaceStoredBranch(session.id, branch.fromId, branch.expectedTailId, userMsg) }
+    catch (error) { const reason = error instanceof Error ? error.message : ''; branchWarnings.value.set(documentWarningKey(owner, session.id), ['branch_changed', 'branch_replace_failed:409'].includes(reason) ? 'conflict' : 'unknown'); return }
+    finally { branchChanging = false }
+    branchWarnings.value.delete(documentWarningKey(owner, session.id))
+    if (accountStore.accountId === owner && chatStore.currentSessionId === session.id) branch.onCommitted?.()
+  } else await chatStore.addMessage(session.id, userMsg)
+  if (accountStore.accountId !== owner) { nMessage.warning(t('chat.accountChangedDuringSend')); return }
+  const userMessageSaved = !!chatStore.messages.get(session.id)?.some(m => m.id === userMsg.id) && !chatStore.unsavedMessages.get(session.id)?.includes(userMsg.id)
+  if (!userMessageSaved) { nMessage.warning(t('chat.messageNotRun'), { duration: 10000 }); return }
+  consumeDraft(startedFromWelcome ? null : session.id, text, files)
   // 自动命名：新会话（标题仍是默认值）用首条消息摘要做标题，侧边栏可读
   if (isDefaultTitle(session.title)) {
     const title = (text || t('chat.filePlaceholder')).replace(/\s+/g, ' ').trim().slice(0, 24)
@@ -2280,14 +2336,11 @@ async function doSend(text: string, files: Attachment[]) {
     startedAt: Date.now(),
   }
   chatStore.addMessage(session.id, assistantMsg)
-  chatStore.setLoading(true)
   sendPreparing.value = false
   if (chatStore.currentSessionId === session.id) {
-    if (inputText.value.trim() === text) inputText.value = ''
-    if (uploadedFiles.value.length === files.length && uploadedFiles.value.every((f, i) => f === files[i])) uploadedFiles.value = []
     quoteRef.value = null
   }
-  beginRun(session.id)
+  const sendController = beginRun(session.id)
 
   // 计时起点：也写入 store 里的响应式副本（flow 渲染基于它）
   const reactiveAssistantMsg = chatStore.messages.get(session.id)?.find((m) => m.id === assistantMsg.id)
@@ -2296,10 +2349,7 @@ async function doSend(text: string, files: Attachment[]) {
   let turnCompleted = false
   try {
     // 滑动窗口：只发最近 40 条历史（解决长会话 prompt 膨胀越聊越慢；后端 compressContext 超限兜底）
-    const apiMessages = (chatStore.messages.get(session.id) || [])
-      .filter((m) => m.id !== assistantMsg.id)
-      .slice(-HISTORY_WINDOW)
-      .map((m) => buildAPIMessage(m))
+    const apiMessages = await prepareApiHistory(session.id, assistantMsg.id, owner, sendController.signal)
 
     if (compareMode.value) {
       turnCompleted = await sendCompare(assistantMsg, apiMessages, session?.id)
@@ -2329,7 +2379,6 @@ async function doSend(text: string, files: Attachment[]) {
       }
     }
   } finally {
-    chatStore.setLoading(false)
     // 兜底保险：流完全结束后，最后一条有过程的助手消息确保默认折叠（对齐主流实现 turnFold）
     // 即使 done 事件异常未触发，也通过状态机 markEnd 强制折叠，避免过程平铺残留
     const runMessages = chatStore.messages.get(session.id) || []
@@ -2345,32 +2394,43 @@ async function doSend(text: string, files: Attachment[]) {
     }
     // AI 回复完成 → 自动发布队列中的内容（一次请求，多条用户消息）
     if (shouldAutoSendQueue(session?.id, chatStore.currentSessionId, pendingQueue.value.length, turnCompleted && !chatStore.messageLoadState.has(session.id))) {
-      const queued = pendingQueue.value.splice(0)
-      void sendQueued(queued.map((q) => q.text))
+      void sendQueued([...pendingQueue.value])
     }
   }
   } finally { sendInProgress = false; sendPreparing.value = false }
 }
 
-/** 自动发布队列：多条用户消息一次请求发给 AI，回复完成后继续处理剩余队列 */
-async function sendQueued(texts: string[]) {
-  // 队列发布同样是"新任务开始"：重置横栏任务胶囊（旧计划"完成"态不再悬挂）
-  planStore.resetProgress()
-  let session = chatStore.currentSession
-  if (!session) {
-    try { session = await chatStore.createSession(texts[0].slice(0, 50)) }
-    catch { nMessage.error(t('chat.sessionCreateFailed')); return }
-  }
-
-  for (const text of texts) {
-    const userMsg: ChatMessage = {
-      id: crypto.randomUUID(),
-      role: 'user',
-      content: text,
-      createdAt: new Date().toISOString(),
+/** Persist queued messages with their stable IDs before removing them from the queue. */
+async function sendQueued(queued: PendingQueueItem[]) {
+  const items = selectQueueBatch(queued)
+  const session = chatStore.currentSession, owner = accountStore.accountId
+  const useCompare = compareMode.value, useAgent = agentMode.value, selectedModels = [...compareModels.value]
+  if (!session || !items.length || chatStore.isLoading || items.some(item => queueMutations.has(item.id))) return
+  if (items.some(item => item.attachmentError)) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
+  if (items.some(item => item.attachments?.length) && (useCompare || !useAgent)) { nMessage.warning(t('chat.queueAttachmentsAgentOnly')); return }
+  const controller = beginRun(session.id)
+  queuePreparingRuns.add(session.id)
+  try {
+    for (const file of items.flatMap(item => item.attachments || [])) {
+      // A cached preview must not make a deleted upload appear available.
+      const res = await fetch(file.url, { method: 'HEAD', cache: 'no-store', signal: controller.signal })
+      if (!res.ok) { nMessage.warning(t('chat.queueAttachmentUnavailable')); endRun(session.id); return }
     }
-    await chatStore.addMessage(session.id, userMsg)
-  }
+    for (const item of items) {
+      if (controller.signal.aborted || accountStore.accountId !== owner) { endRun(session.id); return }
+      const existing = chatStore.messages.get(session.id)?.find(m => m.id === item.id)
+      if (existing) await chatStore.persistMessageById(session.id, item.id)
+      else await chatStore.addMessage(session.id, { id: item.id, role: 'user', content: item.text || t('chat.filePlaceholder'), createdAt: new Date().toISOString(), ...(item.attachments?.length ? { attachments: item.attachments } : {}) })
+      if (chatStore.unsavedMessages.get(session.id)?.includes(item.id)) { endRun(session.id); return }
+    }
+    if (controller.signal.aborted || accountStore.accountId !== owner) { endRun(session.id); return }
+    pendingQueue.removeForSession(session.id, owner, items.map(item => item.id))
+  } catch {
+    if (!controller.signal.aborted && items.some(item => item.attachments?.length)) nMessage.warning(t('chat.queueAttachmentUnavailable'))
+    endRun(session.id)
+    return
+  } finally { queuePreparingRuns.delete(session.id) }
+  planStore.resetProgress()
 
   const assistantMsg: ChatMessage = {
     id: crypto.randomUUID(),
@@ -2381,18 +2441,16 @@ async function sendQueued(texts: string[]) {
     thinking: [],
   }
   chatStore.addMessage(session.id, assistantMsg)
-  chatStore.setLoading(true)
-  beginRun(session.id)
 
   let turnCompleted = false
   try {
     // 滑动窗口：只发最近 40 条历史（解决长会话 prompt 膨胀越聊越慢；后端 compressContext 超限兜底）
-    const apiMessages = (chatStore.messages.get(session.id) || [])
-      .filter((m) => m.id !== assistantMsg.id)
-      .slice(-HISTORY_WINDOW)
-      .map((m) => buildAPIMessage(m))
-    if (agentMode.value) {
-      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id)
+    const apiMessages = await prepareApiHistory(session.id, assistantMsg.id, owner, controller.signal)
+    if (useCompare) {
+      turnCompleted = await sendCompare(assistantMsg, apiMessages, session.id, selectedModels)
+    } else if (useAgent) {
+      const images = items.flatMap(item => (item.attachments || []).filter(file => file.type.startsWith('image/')).map(file => ({ name: file.name, url: file.url })))
+      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, images)
     } else {
       await sendSimpleStream(assistantMsg, apiMessages, session.id)
       turnCompleted = true
@@ -2415,8 +2473,7 @@ async function sendQueued(texts: string[]) {
     }
     // 若用户在自动发布期间又排队了内容 → 继续自动发布，直到队列清空
     if (shouldAutoSendQueue(session?.id, chatStore.currentSessionId, pendingQueue.value.length, turnCompleted && !chatStore.messageLoadState.has(session.id))) {
-      const queued = pendingQueue.value.splice(0)
-      void sendQueued(queued.map((q) => q.text))
+      void sendQueued([...pendingQueue.value])
     }
   }
 }
@@ -2425,22 +2482,22 @@ async function sendQueued(texts: string[]) {
  * 多模型对比模式 — 流式版 /api/chat/compare-stream：多列同时打字机输出
  * 完成后结果 JSON 存 content（历史消息重新渲染为静态多列）
  */
-async function sendCompare(assistantMsg: ChatMessage, apiMessages: Array<{ role: string; content: string }>, sessionId?: string) {
+async function sendCompare(assistantMsg: ChatMessage, apiMessages: Array<{ role: string; content: string }>, sessionId?: string, selectedModels = [...compareModels.value]) {
   const configs = collectProviderConfigs()
   // 初始化打字列（按用户选择顺序；label 来自配置）
-  const chosen = compareModels.value.length > 0 ? compareModels.value : configs.map((c) => c.model)
+  const chosen = selectedModels.length > 0 ? selectedModels : configs.map((c) => c.model)
   compareLive.value = chosen
     .map((m) => ({ id: 'ls-' + m, label: configs.find((c) => c.model === m)?.label || m, text: '', done: false }))
   compareLiveReco.value = ''
   compareLiveFinished.value = false
   compareActiveId.value = assistantMsg.id
   // Capture run-local columns and controller before another session can start.
-  const columns = compareLive.value, compareSignal = abortController.value?.signal
+  const columns = compareLive.value, compareSignal = (sessionId ? runControllers.get(sessionId) : abortController.value)?.signal
   let recommendation = '', completed = false
   try {
     const resp = await fetch('/api/chat/compare-stream', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: compareSignal,
-      body: JSON.stringify({ messages: apiMessages, models: compareModels.value.length > 0 ? compareModels.value : undefined, providerConfigs: configs }),
+      body: JSON.stringify({ messages: apiMessages, models: selectedModels.length > 0 ? selectedModels : undefined, providerConfigs: configs }),
     })
     if (!resp.ok) { const d = await resp.json().catch(() => ({})); throw new Error(d?.error || `HTTP ${resp.status}`) }
     if (!resp.body) throw new Error('no body')
@@ -2567,11 +2624,13 @@ async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ 
     return false
   }
 
-  const streamOk = await attemptStream()
+  let streamOk: boolean
+  try { streamOk = await attemptStream() }
+  catch (error) { await flushAllPending(reactiveMsg); throw error }
   if (!streamOk) {
     // Without a done event, preserve the partial answer and keep an explanation
     // on the visible message instead of relying only on a transient toast.
-    await flushAllPending()
+    await flushAllPending(reactiveMsg)
     if (!receivedTerminalError && !runSignal?.aborted && !reactiveMsg.stopReason) {
       reactiveMsg.stopReason = { reason: 'connection_interrupted', message: t('chat.streamInterrupted') }
     }
@@ -2603,6 +2662,7 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
   if (!msg.flow) msg.flow = []
   if (msg.retrying && ['thinking_chunk', 'content_chunk', 'content', 'tool_call', 'done'].includes(event)) msg.retrying = undefined
   const visibleSession = !sessionId || sessionId === chatStore.currentSessionId
+  const stream = streams.get(msg.id)
 
   switch (event) {
     case 'thinking': {
@@ -2623,7 +2683,6 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       // 真实推理 → 累积 + 统一打字机 tick（与正文同引擎：不再全速喷射）
       aiStatus.value = 'chat.statusThinking'
       aiStatusTarget.value = ''
-      streamTarget = msg
       stream?.pushReasoning(data.text || '')
       break
     }
@@ -2757,9 +2816,10 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       applyResponseTextItem(msg, data, 'delta')
       aiStatus.value = 'chat.statusGenerating'
       // 2026-08-29 超级协作平台：把待应用的 actor 落到这条 assistant 消息
-      if (pendingActor && msg && msg.role === 'assistant') {
+      const pendingActor = pendingActors.get(msg.id)
+      if (pendingActor && msg.role === 'assistant') {
         msg.actor = pendingActor
-        pendingActor = undefined
+        pendingActors.delete(msg.id)
       }
       // 注意：执行中（含工具间简短说明）全程平铺，不折叠——折叠只在 done（轮次完成）时触发（主流实现 turnFold 逻辑）
       // 2026-08-25：不再 markAllThinkingDone——正文开始时思考可能还在前端打字机播（模型 reasoning 一次性到达），
@@ -2771,7 +2831,6 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       if (typeof msg.content === 'string') msg.content += text
       else msg.content = text
       // 累积 + 统一打字机 tick，逐段呈现（防一次性出结果）
-      streamTarget = msg
       stream?.pushText(text)
       // 边生成边朗读（设置项 streamRead）：攒够一块且"本轮本来就会读"时才真的出声，
       // 判定与收尾全在 useChatSpeech 里，这里只负责把增量递进去
@@ -2863,7 +2922,7 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       }
       // 2026-08-29 超级协作平台：发言人标识，应用到当前 assistant 消息
       if (typeof data.actor === 'string' && data.actor) {
-        pendingActor = data.actor
+        pendingActors.set(msg.id, data.actor)
         if (msg && msg.role === 'assistant') msg.actor = data.actor
       }
       break
@@ -2889,8 +2948,7 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       // 流式画图（主流实现同款"先出画板再逐框绘制"）：SVG 块追加到进行中的图节点，
       // 元素闭合即被浏览器绘制 → 视觉上像实时画图；无进行中节点则先建空"画板"
       if (typeof data.chunk === 'string') {
-        streamTarget = msg
-        stream?.appendDiagramChunk(data.chunk)
+          stream?.appendDiagramChunk(data.chunk)
       }
       break
     }
@@ -3001,8 +3059,8 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       const streamRef = stream
       const answerText = typeof msg.content === 'string' ? msg.content : undefined
       const finishing = streamRef ? streamRef.finish(answerText) : Promise.resolve()
-      stream = null
-      streamTarget = null
+      streams.take(msg.id)
+      pendingActors.delete(msg.id)
       void finishing.then(() => {
         // 兜底对账（正常路径 finish 已让末段 == content，此处退化为 noop）+ received 态落盘
         syncTextToFlow(msg)
@@ -3056,8 +3114,8 @@ function handleAgentEvent(event: string, data: any, msg: ChatMessage, sessionId?
       } else {
         // A retry or pause may be followed by more events; only a terminal error
         // should close this stream. Flush text before saving the partial reply.
-        applyAgentStreamError(msg, stream, data, t('chat.stopReasonDefault'))
-        void flushAllPending()
+        applyAgentStreamError(msg, stream ?? null, data, t('chat.stopReasonDefault'))
+        void flushAllPending(msg)
         aiStatus.value = null
         aiStatusTarget.value = ''
       }
@@ -3100,14 +3158,15 @@ function onToolAllowSession(tc: ToolCallEvent) {
  * 简单聊天模式 — 默认 /api/chat/stream 原始 SSE 流式；设置关闭"流式响应"时走非流式 /api/chat
  */
 async function sendSimpleStream(assistantMsg: ChatMessage, apiMessages: Array<{ role: string; content: string }>, sessionId: string) {
+  const selectedModel = appStore.currentModel
+  const plainSignal = runControllers.get(sessionId)?.signal
   const findMessage = () => chatStore.messages.get(sessionId)?.find((m) => m.id === assistantMsg.id)
   // 关闭流式：一次性拿完整回复（无打字机）
   if (!appStore.streamingEnabled) {
-    const plainSignal = abortController.value?.signal
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: apiMessages, model: appStore.currentModel }),
+      body: JSON.stringify({ messages: apiMessages, model: selectedModel }),
       signal: plainSignal,
     })
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
@@ -3119,11 +3178,10 @@ async function sendSimpleStream(assistantMsg: ChatMessage, apiMessages: Array<{ 
     return
   }
 
-  const plainSignal = abortController.value?.signal
   const res = await fetch('/api/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messages: apiMessages, model: appStore.currentModel }),
+    body: JSON.stringify({ messages: apiMessages, model: selectedModel }),
     signal: plainSignal,
   })
 
@@ -3173,7 +3231,7 @@ async function sendSimpleStream(assistantMsg: ChatMessage, apiMessages: Array<{ 
             assistantMsg.promptTokens = chunk.usage.prompt_tokens || 0
             assistantMsg.completionTokens = chunk.usage.completion_tokens || 0
             // 简单模式由前端指定模型（请求体里就是它），归属直接取当前模型
-            assistantMsg.model = appStore.currentModel
+            assistantMsg.model = selectedModel
           }
           const content = chunk.choices?.[0]?.delta?.content
           if (content) {

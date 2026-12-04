@@ -9,7 +9,7 @@
  *     不能让 OCR 拖慢或阻断发送（图片文字只是增强，不是必需品）
  *   · 无论成败都要清空 `<input type=file>` 的 value —— 否则同一个文件第二次选不上（change 不触发）
  */
-import { ref, type Ref } from 'vue'
+import { computed, ref, watch, type Ref } from 'vue'
 import type { Attachment } from '@/types'
 import { errMsg } from '@/utils/i18n-error'
 
@@ -18,6 +18,7 @@ export interface UseAttachmentsOptions {
   uploadedFiles: Ref<Attachment[]>
   /** 当前会话 id（作为上传归属，后端按会话关联文件） */
   sessionId: () => string | undefined
+  accountId?: () => string
   addAttachments: (sessionId: string | null, files: Attachment[]) => void
   updateAttachment: (sessionId: string | null, predicate: (file: Attachment) => boolean, update: (file: Attachment) => void) => void
   /** 隐藏的 file input（用于上传结束后重置 value） */
@@ -33,12 +34,16 @@ export interface UseAttachmentsOptions {
 
 export function useAttachments(opts: UseAttachmentsOptions) {
   const uploading = ref(false)
-  let pendingUploads = 0
+  let pendingUploads = 0, accountEpoch = 0
+  const pendingByScope = ref(new Map<string, number>())
+  const scope = (sid: string | undefined, owner: string) => JSON.stringify([owner, sid || null])
+  const uploadingCurrent = computed(() => (pendingByScope.value.get(scope(opts.sessionId(), opts.accountId?.() || '')) || 0) > 0)
+  if (opts.accountId) watch(opts.accountId, () => { accountEpoch++ }, { flush: 'sync' })
   const uploadUrl = opts.uploadUrl ?? '/api/upload'
   const ocrUrl = opts.ocrUrl ?? '/api/ocr'
 
   /** 上传成功后旁路跑 OCR，结果回填到附件上（失败静默，不影响发送） */
-  function runOcr(file: Attachment, sessionId: string | null) {
+  function runOcr(file: Attachment, sessionId: string | null, ownerEpoch: number) {
     fetch(ocrUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -46,7 +51,7 @@ export function useAttachments(opts: UseAttachmentsOptions) {
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((res) => {
-        if (res && Array.isArray(res.texts) && res.texts.length > 0) {
+        if (ownerEpoch === accountEpoch && res && Array.isArray(res.texts) && res.texts.length > 0) {
           opts.updateAttachment(sessionId, (a) => a.id === file.id, (a) => { a.ocrTexts = res.texts })
         }
       })
@@ -63,7 +68,9 @@ export function useAttachments(opts: UseAttachmentsOptions) {
     const formData = new FormData()
 
     // 上传归属：后端按 session_id 归档，缺了会导致文件散落在会话之外
-    const sid = opts.sessionId()
+    const sid = opts.sessionId(), ownerEpoch = accountEpoch
+    const uploadScope = scope(sid, opts.accountId?.() || '')
+    pendingByScope.value.set(uploadScope, (pendingByScope.value.get(uploadScope) || 0) + 1)
     if (sid) formData.append('session_id', sid)
 
     for (let i = 0; i < rawFiles.length; i++) {
@@ -79,15 +86,18 @@ export function useAttachments(opts: UseAttachmentsOptions) {
       }
 
       const data = await res.json()
+      if (ownerEpoch !== accountEpoch) { opts.onError(opts.t('chat.uploadAccountChanged')); return }
       opts.addAttachments(sid || null, data.files)
       // 自动 OCR：图片上传后本地识别文字（RapidOCR，免费开源）→ 发消息时注入对话
       for (const f of data.files as Attachment[]) {
-        if (f.type?.startsWith('image/') && f.url) runOcr(f, sid || null)
+        if (f.type?.startsWith('image/') && f.url) runOcr(f, sid || null, ownerEpoch)
       }
     } catch (err: any) {
       opts.onError(opts.t('chat.uploadFailMsg', { msg: err.message }))
     } finally {
       pendingUploads--
+      const left = (pendingByScope.value.get(uploadScope) || 1) - 1
+      if (left) pendingByScope.value.set(uploadScope, left); else pendingByScope.value.delete(uploadScope)
       uploading.value = pendingUploads > 0
       // Reset input so same file can be re-selected
       input.value = ''
@@ -104,5 +114,5 @@ export function useAttachments(opts: UseAttachmentsOptions) {
     window.open(att.url, '_blank', 'noopener,noreferrer')
   }
 
-  return { uploading, handleFileSelect, removeFile, openAttachment }
+  return { uploading, uploadingCurrent, handleFileSelect, removeFile, openAttachment }
 }
