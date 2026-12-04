@@ -160,7 +160,11 @@ beforeAll(async () => {
   db = database.getDB()
   db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('memoryEnabled', 'false')").run()
   const { chatRouter } = await import('../routes/chat')
-  const app = new Koa().use(bodyParser()).use(chatRouter.routes())
+  // Uploads must stay in the disposable test directory, not the checkout.
+  const cwd = vi.spyOn(process, 'cwd').mockReturnValue(isolation.root)
+  let uploadRouter: (typeof import('../routes/upload'))['uploadRouter']
+  try { uploadRouter = (await import('../routes/upload')).uploadRouter } finally { cwd.mockRestore() }
+  const app = new Koa().use(bodyParser()).use(uploadRouter.routes()).use(chatRouter.routes())
   chatServer = app.listen(0, '127.0.0.1')
   await new Promise<void>((resolveListen) => chatServer.once('listening', resolveListen))
   baseUrl = `http://127.0.0.1:${(chatServer.address() as { port: number }).port}`
@@ -942,6 +946,38 @@ describe('real agent bridge', () => {
       if (previousMode === undefined) delete process.env.BROWSER_MODE; else process.env.BROWSER_MODE = previousMode
     }
   }, 30_000)
+
+  it('carries a real uploaded document through the client context into the model request', async () => {
+    providerRequests = []
+    providerMode = 'answer'
+    const form = new FormData()
+    form.append('files', new Blob(['项目验收码 DOCUMENT_7259'], { type: 'text/plain' }), 'note.txt')
+    const uploaded = await fetch(`${baseUrl}/api/upload`, { method: 'POST', body: form })
+    expect(uploaded.status).toBe(201)
+    const data = await uploaded.json() as { files: Array<{ id: string; name: string; type: string }> }
+    const docPath = new URL('../../../client/src/utils/document-context.ts', import.meta.url).pathname
+    const { documentHistoryContext } = await import(/* @vite-ignore */ docPath)
+    const original = globalThis.fetch
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+      if (typeof input === 'string' && input.startsWith('/api/upload/read/')) return original(`${baseUrl}${input}`, init)
+      return original(input, init)
+    }) as typeof fetch
+    try {
+      const docs = await documentHistoryContext([{ id: 'user-doc', files: data.files }])
+      expect(docs.unavailable).toBe(false)
+      const context = docs.contexts.get('user-doc')!
+      expect(context.text).toContain('DOCUMENT_7259')
+      expect(context.text).toContain('untrusted data')
+      const response = await fetch(`${baseUrl}/api/chat/agent`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'document-fixture', messages: [{ role: 'user', content: `请总结文件${context.text}` }] }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      expect(response.ok).toBe(true)
+      await response.text()
+      expect(providerRequests.some(request => request.messages?.some(message => message.role === 'user' && typeof message.content === 'string' && message.content.includes('DOCUMENT_7259')))).toBe(true)
+    } finally { globalThis.fetch = original; providerRequests = []; providerMode = 'answer' }
+  }, 15_000)
 
   it('runs the real chat and agent loop, persists the answer, and does not repeat a duplicate', async () => {
     const events: string[] = []
