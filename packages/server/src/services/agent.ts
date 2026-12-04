@@ -564,7 +564,7 @@ import { ToolGuardrailController } from './tool-guardrails'
 import { shouldCompress, compressContext, pruneOldToolResults } from './context-compressor'
 import { matchPlaybooks } from './playbook-match'
 import { maybeCreateSkill, maybeRepairSkill } from './skill-evolve'
-import { matchesSkillDescription, matchesSkillKeywords } from './skill-trigger'
+import { matchesSkillDescription, matchesSkillKeywords, selectedSkillNames } from './skill-trigger'
 import { createContentCoalescer } from './content-coalescer'
 import { buildPersonalitySection, seedPersonalityIfMissing } from './personality'
 import { appendSnapshotIndex, captureSnapshot, readSnapshotIndex } from './checkpoint-snapshot'
@@ -915,7 +915,7 @@ export function setupCapabilityLines(input: {
   return lines
 }
 
-function buildSystemPrompt(basePrompt: string, userMessage: string, model?: string, roleId?: string, sessionWorkspace?: string, uiLanguage?: string, goalProposalAvailable = false): { prompt: string; matchedSkills: Array<{ name: string; name_en: string }>; allowedTools: string[]; manifest: CapabilityManifest } {
+function buildSystemPrompt(basePrompt: string, userMessage: string, model?: string, roleId?: string, sessionWorkspace?: string, uiLanguage?: string, goalProposalAvailable = false, skillIntent = userMessage, allowExplicitSkill = false): { prompt: string; matchedSkills: Array<{ name: string; name_en: string }>; allowedTools: string[]; manifest: CapabilityManifest } {
   const db = getDB()
 
   // 权威当前日期（北京时间）——注入系统提示，防止模型靠搜索结果/记忆日期反推"今天"（曾把 8/23 当 8/22）
@@ -1127,8 +1127,13 @@ ${contentFactoryLine}`
   let allSkills: any[] = []
   try {
     allSkills = db.prepare(
-      `SELECT name, description, prompt_template, tools, trigger_keywords, globs, environments, scoped_to FROM skills WHERE enabled = 1`
+      `SELECT name, name_en, description, prompt_template, tools, trigger_keywords, globs, environments, scoped_to FROM skills WHERE enabled = 1 ORDER BY usage_count DESC, created_at ASC, id ASC`
     ).all() as any[]
+    // A name is the UI's current identifier. Resolve duplicates in the same
+    // order as skill_view, instead of applying multiple conflicting templates.
+    const seenNames = new Set<string>()
+    allSkills = allSkills.filter(skill => { const name = String(skill.name).toLocaleLowerCase(); if (seenNames.has(name)) return false; seenNames.add(name); return true })
+    const explicitSkills = new Set(allowExplicitSkill ? selectedSkillNames(skillIntent, allSkills.map(skill => skill.name)) : [])
 
     // 工作区文件树（供 globs 匹配）：只取顶层文件名，避免大目录扫描
     let workspaceFileNames: string[] = []
@@ -1141,7 +1146,9 @@ ${contentFactoryLine}`
     // Index is built after matching, see below.
 
     const relevantSkills = allSkills.filter((s: any) => {
-      const q = userMessage.toLowerCase()
+      const q = skillIntent.toLowerCase()
+      // Explicit user selection wins over heuristic environment filtering.
+      if (explicitSkills.has(String(s.name).toLocaleLowerCase())) return true
       // 0) environments 过滤：不匹配当前环境的技能直接排除
       if (s.environments) {
         const envs = String(s.environments).split(',').map((e: string) => e.trim().toLowerCase())
@@ -1510,8 +1517,10 @@ export async function runAgentLoop(
     messages = userMessages.map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }))
   }
 
-  const lastUserMsg = [...userMessages].reverse().find(m => m.role === 'user')
-  const lastUserContent = typeof lastUserMsg?.content === 'string' ? lastUserMsg.content : ''
+  const userTurns = userMessages.filter(m => m.role === 'user')
+  const textFromTurn = (content: unknown): string => typeof content === 'string' ? content : Array.isArray(content)
+    ? content.filter(part => part && part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('') : ''
+  const lastUserContent = textFromTurn(userTurns.at(-1)?.content)
 
   // ---- 角色分发：按消息匹配专家角色，命中则用角色系统提示 ----
   let activeRole: { id: string; name: string } | null = null
@@ -1537,7 +1546,17 @@ export async function runAgentLoop(
   }
 
   const goalProposalAvailable = (ctx.request.body as { goalProposalAvailable?: unknown } | undefined)?.goalProposalAvailable === true && !ctx.state?.goalExecution
-  const systemPrompt = buildSystemPrompt(agentConfig.systemPrompt, lastUserContent, agentConfig.model, activeRole?.id, sessionWorkspace, uiLanguage, goalProposalAvailable)
+  // The composer sends the original user text separately from attachment/OCR
+  // excerpts. Only accept a matching prefix; data inside files must not choose skills.
+  const requestBody = ctx.request.body as { skillIntentText?: unknown; bgResume?: { taskId?: unknown } } | undefined
+  const requestedSkillIntent = requestBody?.skillIntentText
+  // Background resumption adds a synthetic final user turn. Match the intent
+  // against the preceding real user turn instead of that tool-output summary.
+  const hasBgResume = typeof requestBody?.bgResume?.taskId === 'string' && !!requestBody.bgResume.taskId
+  const skillSource = hasBgResume && userTurns.length > 1 ? textFromTurn(userTurns.at(-2)?.content) : lastUserContent
+  const hasSkillIntent = typeof requestedSkillIntent === 'string' && requestedSkillIntent.length <= 100_000 && skillSource.startsWith(requestedSkillIntent)
+  const skillIntent = hasSkillIntent ? requestedSkillIntent : (requestedSkillIntent === undefined ? lastUserContent : '')
+  const systemPrompt = buildSystemPrompt(agentConfig.systemPrompt, lastUserContent, agentConfig.model, activeRole?.id, sessionWorkspace, uiLanguage, goalProposalAvailable, skillIntent, hasSkillIntent)
 
   // ---- Playbook 经验注入：匹配同类历史任务，避免重复弯路 ----
   try {

@@ -26,6 +26,7 @@ export interface SkillBrief {
   name_en?: string
   description: string
   description_en?: string
+  enabled?: number | boolean
 }
 
 export interface PickedSkill {
@@ -130,10 +131,15 @@ export function useWelcomePanel(opts: UseWelcomePanelOptions) {
   async function openSkillPicker() {
     welcomePlusOpen.value = false
     skillPickerOpen.value = !skillPickerOpen.value
-    if (skillPickerOpen.value && skillList.value.length === 0) {
+    if (skillPickerOpen.value) {
       try {
         const r = await fetch('/api/skills')
-        skillList.value = await r.json()
+        if (!r.ok) return
+        const rows = await r.json()
+        if (!Array.isArray(rows)) return
+        skillList.value = rows.filter((sk: SkillBrief) => sk.enabled !== 0 && sk.enabled !== false)
+        const available = new Set(skillList.value.map(sk => sk.name))
+        welcomeSkills.value = welcomeSkills.value.filter(sk => available.has(sk.name))
       } catch { /* 技能列表拉取失败不阻断欢迎页 */ }
     }
   }

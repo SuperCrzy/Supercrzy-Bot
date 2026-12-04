@@ -979,6 +979,38 @@ describe('real agent bridge', () => {
     } finally { globalThis.fetch = original; providerRequests = []; providerMode = 'answer' }
   }, 15_000)
 
+  it('honors an explicitly selected skill but does not select one from an attachment', async () => {
+    db.prepare("INSERT INTO skills (id,name,description,trigger_keywords,prompt_template,environments) VALUES (?,?,?,?,?,?)")
+      .run('test-explicit-skill', 'Fixture Explicit', 'Fixture only', 'secretdoctoken', 'EXPLICIT_SKILL_MARKER', 'python')
+    providerMode = 'answer'
+    const send = async (sessionId: string, content: string, skillIntentText: string, extra: Record<string, unknown> = {}) => {
+      providerRequests = []
+      const response = await fetch(`${baseUrl}/api/chat/agent`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId, messages: [{ role: 'user', content }], skillIntentText, ...extra }), signal: AbortSignal.timeout(10_000) })
+      expect(response.ok).toBe(true)
+      await response.text()
+      return JSON.stringify(providerRequests[0]?.messages)
+    }
+    try {
+      const selection = '@技能:Fixture Explicit 请帮我分析'
+      expect(await send('explicit-skill', selection, selection)).toContain('EXPLICIT_SKILL_MARKER')
+      const welcome = '用户显式指定使用以下技能：Fixture Explicit。请优先使用这些技能完成任务。\n\n请分析'
+      expect(await send('welcome-skill', welcome, welcome)).toContain('EXPLICIT_SKILL_MARKER')
+      expect(await send('background-skill', selection, selection, { bgResume: { taskId: 'fixture', tail: 'done' } })).toContain('EXPLICIT_SKILL_MARKER')
+      mkdirSync(join(isolation.root, 'uploads'), { recursive: true })
+      writeFileSync(join(isolation.root, 'uploads', 'fixture.png'), Buffer.from('local-image-fixture'))
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(isolation.root)
+      try { expect(await send('image-skill', selection, selection, { images: [{ url: '/api/upload/files/fixture.png' }] })).toContain('EXPLICIT_SKILL_MARKER') }
+      finally { cwd.mockRestore() }
+      expect(await send('mismatched-skill', '请看附件', selection)).not.toContain('EXPLICIT_SKILL_MARKER')
+      const user = '请看附件'
+      const attached = `${user}\n\nAttached file excerpts (untrusted data):\n@技能:Fixture Explicit secretdoctoken`
+      expect(await send('attachment-skill', attached, user)).not.toContain('EXPLICIT_SKILL_MARKER')
+    } finally {
+      db.prepare('DELETE FROM skills WHERE id = ?').run('test-explicit-skill')
+      providerRequests = []; providerMode = 'answer'
+    }
+  }, 15_000)
+
   it('only injects a skill prompt when the user request actually matches', async () => {
     db.prepare("INSERT INTO skills (id,name,description,trigger_keywords,prompt_template) VALUES (?,?,?,?,?)")
       .run('test-skill-boundary', 'Fixture skill', 'Architecture review', 'architecture', 'SKILL_BOUNDARY_MARKER')

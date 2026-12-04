@@ -34,3 +34,21 @@ it('does not send when an IME only reports keyCode 229 (isComposing false)', () 
   trigger.onInputEnter({ isComposing: false, keyCode: 229, key: 'Enter', preventDefault } as unknown as KeyboardEvent)
   expect(send).not.toHaveBeenCalled()
 })
+
+
+it('only offers enabled skills in the composer', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify([{ name: 'available', enabled: 1 }, { name: 'disabled', enabled: 0 }]))))
+  try {
+    const trigger = useInputTrigger({ inputText: ref(''), inputRef: ref(null), t: x => x, sessions: () => [], currentSessionId: () => undefined, currentWorkspaceDir: () => undefined, welcomePlusOpen: ref(false), onNewChat: () => {}, onSend: () => {}, onInfo: () => {} })
+    trigger.triggerState.value = { char: '@', query: '', mode: 'skill' }
+    await trigger.loadTriggerCandidates('@', '')
+    expect(trigger.triggerCandidates.value.map(item => item.label)).toEqual(['available'])
+  } finally { vi.unstubAllGlobals() }
+})
+
+it('separates a selected skill from text typed immediately afterwards', () => {
+  const inputText = ref('@')
+  const trigger = useInputTrigger({ inputText, inputRef: ref(null), t: x => x, sessions: () => [], currentSessionId: () => undefined, currentWorkspaceDir: () => undefined, welcomePlusOpen: ref(false), onNewChat: () => {}, onSend: () => {}, onInfo: () => {} })
+  trigger.applyTrigger({ key: 'skill-one', label: 'Research Helper', section: 'skills', kind: 'skill' })
+  expect(inputText.value).toBe('@技能:Research Helper ')
+})

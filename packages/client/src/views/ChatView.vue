@@ -1955,8 +1955,8 @@ const { onBgTaskDone } = useBgTaskResume({
   currentSessionId: () => chatStore.currentSessionId,
   send: async (assistantMsg, _msgs, bgResume, sid) => {
     const owner = accountStore.accountId
-    const history = await prepareApiHistory(sid, assistantMsg.id, owner, runControllers.get(sid)?.signal)
-    await sendAgentMessage(assistantMsg, history, undefined, sid, undefined, bgResume)
+    const { apiMessages, skillIntentText } = await prepareApiHistory(sid, assistantMsg.id, owner, runControllers.get(sid)?.signal)
+    await sendAgentMessage(assistantMsg, apiMessages, undefined, sid, undefined, bgResume, skillIntentText)
   },
   addMessage: (sid, msg) => chatStore.addMessage(sid, msg),
   persistMessage: (sid, id) => chatStore.persistMessageById(sid, id),
@@ -2198,7 +2198,10 @@ async function prepareApiHistory(sessionId: string, assistantId: string, owner: 
   const docs = await documentHistoryContext(history.filter(m => m.role === 'user').map(m => ({ id: m.id, files: attachmentList(m) })), signal)
   if (signal?.aborted || accountStore.accountId !== owner) throw new DOMException('Aborted', 'AbortError')
   setDocumentWarning(owner, sessionId, docs.unavailable)
-  return history.map(m => { const message = buildAPIMessage(m), context = docs.contexts.get(m.id); return context ? { ...message, content: message.content + context.text + (context.unavailable ? `\n[${t('chat.docsContentUnavailable')}]` : '') } : message })
+  const lastUser = [...history].reverse().find(m => m.role === 'user')
+  const skillIntentText = lastUser ? textOf(lastUser.content) : ''
+  const apiMessages = history.map(m => { const message = buildAPIMessage(m), context = docs.contexts.get(m.id); return context ? { ...message, content: message.content + context.text + (context.unavailable ? `\n[${t('chat.docsContentUnavailable')}]` : '') } : message })
+  return { apiMessages, skillIntentText }
 }
 
 /** 未配置 API Key 时拦截发送：跳转模型页 + 轻提示（发送按钮 title 也提示"先配置模型"） */
@@ -2353,14 +2356,14 @@ async function doSend(text: string, files: Attachment[], branch?: { fromId: stri
   let turnCompleted = false
   try {
     // 滑动窗口：只发最近 40 条历史（解决长会话 prompt 膨胀越聊越慢；后端 compressContext 超限兜底）
-    const apiMessages = await prepareApiHistory(session.id, assistantMsg.id, owner, sendController.signal)
+    const { apiMessages, skillIntentText } = await prepareApiHistory(session.id, assistantMsg.id, owner, sendController.signal)
 
     if (compareMode.value) {
       turnCompleted = await sendCompare(assistantMsg, apiMessages, session?.id)
     } else if (agentMode.value) {
       // 视觉多模态：图片附件 → 传给后端注入 vision 模型（2026-08-23）
       const imgList = files.filter((f) => f.type.startsWith('image/')).map((f) => ({ name: f.name, url: f.url }))
-      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, imgList)
+      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, imgList, undefined, skillIntentText)
     } else {
       await sendSimpleStream(assistantMsg, apiMessages, session.id)
       turnCompleted = true
@@ -2449,12 +2452,12 @@ async function sendQueued(queued: PendingQueueItem[]) {
   let turnCompleted = false
   try {
     // 滑动窗口：只发最近 40 条历史（解决长会话 prompt 膨胀越聊越慢；后端 compressContext 超限兜底）
-    const apiMessages = await prepareApiHistory(session.id, assistantMsg.id, owner, controller.signal)
+    const { apiMessages, skillIntentText } = await prepareApiHistory(session.id, assistantMsg.id, owner, controller.signal)
     if (useCompare) {
       turnCompleted = await sendCompare(assistantMsg, apiMessages, session.id, selectedModels)
     } else if (useAgent) {
       const images = items.flatMap(item => (item.attachments || []).filter(file => file.type.startsWith('image/')).map(file => ({ name: file.name, url: file.url })))
-      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, images)
+      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, images, undefined, skillIntentText)
     } else {
       await sendSimpleStream(assistantMsg, apiMessages, session.id)
       turnCompleted = true
@@ -2536,7 +2539,7 @@ async function sendCompare(assistantMsg: ChatMessage, apiMessages: Array<{ role:
 /**
  * Agent 模式 — 使用 /api/chat/agent，处理 named SSE 事件
  */
-async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ role: string; content: string }>, resumeCheckpoint?: string, sessionId?: string, images?: Array<{ name?: string; url?: string }>, bgResume?: { taskId: string; title?: string; exitCode?: number | null; tail?: string }) {
+async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ role: string; content: string }>, resumeCheckpoint?: string, sessionId?: string, images?: Array<{ name?: string; url?: string }>, bgResume?: { taskId: string; title?: string; exitCode?: number | null; tail?: string }, skillIntentText?: string) {
   // 关键：用 store 里的响应式对象作为流式更新目标。
   // assistantMsg 是原始对象，直接改它的 flow/text 不会触发 Vue 渲染
   // （Vue3 reactive 只追踪 proxy），导致所有更新合并到一次渲染 → 一次性出结果。
@@ -2564,7 +2567,7 @@ async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ 
     const res = await fetch('/api/chat/agent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: apiMessages, model: appStore.currentModel, resumeCheckpoint, sessionId, language: locale.value, images: images && images.length > 0 ? images : undefined, bgResume, goalProposalAvailable: goalsEnabled && !isMobile.value }),
+      body: JSON.stringify({ messages: apiMessages, model: appStore.currentModel, resumeCheckpoint, sessionId, language: locale.value, images: images && images.length > 0 ? images : undefined, bgResume, skillIntentText, goalProposalAvailable: goalsEnabled && !isMobile.value }),
       signal: runSignal,
     })
     if (!res.ok) {

@@ -150,7 +150,7 @@ export function useInputTrigger(opts: UseInputTriggerOptions) {
         const res = await fetch('/api/skills')
         if (res.ok) {
           const skills: any[] = await res.json()
-          out.push(...skills.map((s) => ({
+          out.push(...skills.filter((s) => s.enabled !== 0 && s.enabled !== false).map((s) => ({
             key: `skill-${s.name}`, label: s.name, desc: s.description || '', section: t('chat.trigger.secSkills'), kind: 'skill' as const, value: s.name,
           })).filter((c) => c.label.toLowerCase().includes(q)))
         }
@@ -257,7 +257,7 @@ export function useInputTrigger(opts: UseInputTriggerOptions) {
     if (c.kind === 'file') {
       inputText.value = `${replaced}@${c.label}（路径:${c.value}）`.trimStart()
     } else if (c.kind === 'skill') {
-      inputText.value = `${replaced}@技能:${c.label}`.trimStart()
+      inputText.value = `${replaced}@技能:${c.label} `.trimStart()
     } else if (c.kind === 'session') {
       inputText.value = `${replaced}@会话:${c.label}`.trimStart()
     }

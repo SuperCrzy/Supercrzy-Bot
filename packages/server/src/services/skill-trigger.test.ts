@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { matchesSkillKeywords, matchesSkillDescription } from './skill-trigger'
+import { matchesSkillKeywords, matchesSkillDescription, selectedSkillNames } from './skill-trigger'
 
 describe('skill trigger matching', () => {
   it('does not activate all skills on an empty or whitespace-only request', () => {
@@ -28,4 +28,15 @@ it('does not treat a substring inside an English description as intent', () => {
   expect(matchesSkillDescription('digital art', 'Git project workflow')).toBe(false)
   expect(matchesSkillDescription('git', 'Git project workflow')).toBe(true)
   expect(matchesSkillDescription('生成报告', '支持生成报告和汇总')).toBe(true)
+})
+
+
+it('resolves selected skill names exactly, preferring the longest match', () => {
+  const names = ['review', 'review plus', 'superpowers/brainstorming', '设计']
+  expect(selectedSkillNames('请用 @技能:review plus，完成分析', names)).toEqual(['review plus'])
+  expect(selectedSkillNames('@技能:superpowers/brainstorming 做方案', names)).toEqual(['superpowers/brainstorming'])
+  expect(selectedSkillNames('用户显式指定使用以下技能：review plus, 设计。请优先使用这些技能完成任务。\n\n分析', names)).toEqual(['review plus', '设计'])
+  expect(selectedSkillNames('User explicitly asked to use these skills: review plus. Prioritize them.\n\nAnalyze', names)).toEqual(['review plus'])
+  expect(selectedSkillNames('@技能:reviewer', names)).toEqual([])
+  expect(selectedSkillNames('邮件a@技能:设计', names)).toEqual([])
 })
