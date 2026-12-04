@@ -564,7 +564,7 @@ import { ToolGuardrailController } from './tool-guardrails'
 import { shouldCompress, compressContext, pruneOldToolResults } from './context-compressor'
 import { matchPlaybooks } from './playbook-match'
 import { maybeCreateSkill, maybeRepairSkill } from './skill-evolve'
-import { matchesSkillKeywords } from './skill-trigger'
+import { matchesSkillDescription, matchesSkillKeywords } from './skill-trigger'
 import { createContentCoalescer } from './content-coalescer'
 import { buildPersonalitySection, seedPersonalityIfMissing } from './personality'
 import { appendSnapshotIndex, captureSnapshot, readSnapshotIndex } from './checkpoint-snapshot'
@@ -1163,9 +1163,7 @@ ${contentFactoryLine}`
       }
       // 2) description 语义兜底：用户查询的关键词出现在技能描述中 → 激活
       if (s.description) {
-        const desc = s.description.toLowerCase()
-        const terms = q.replace(/[，。！？；、,.!?;:]/g, ' ').split(/\s+/).filter((w) => w.length >= 2)
-        if (terms.some((t: string) => desc.includes(t))) return true
+        if (matchesSkillDescription(q, s.description)) return true
       }
       return false
     })

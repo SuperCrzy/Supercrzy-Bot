@@ -979,6 +979,23 @@ describe('real agent bridge', () => {
     } finally { globalThis.fetch = original; providerRequests = []; providerMode = 'answer' }
   }, 15_000)
 
+  it('only injects a skill prompt when the user request actually matches', async () => {
+    db.prepare("INSERT INTO skills (id,name,description,trigger_keywords,prompt_template) VALUES (?,?,?,?,?)")
+      .run('test-skill-boundary', 'Fixture skill', 'Architecture review', 'architecture', 'SKILL_BOUNDARY_MARKER')
+    providerMode = 'answer'
+    try {
+      providerRequests = []
+      await remote.runRemoteTask({ db, accountId: 'test-account', taskId: 'skill-unrelated', prompt: 'hi', baseUrl, onEvent: () => {} })
+      expect(JSON.stringify(providerRequests[0]?.messages)).not.toContain('SKILL_BOUNDARY_MARKER')
+      providerRequests = []
+      await remote.runRemoteTask({ db, accountId: 'test-account', taskId: 'skill-relevant', prompt: 'architecture', baseUrl, onEvent: () => {} })
+      expect(JSON.stringify(providerRequests[0]?.messages)).toContain('SKILL_BOUNDARY_MARKER')
+    } finally {
+      db.prepare('DELETE FROM skills WHERE id = ?').run('test-skill-boundary')
+      providerRequests = []; providerMode = 'answer'
+    }
+  }, 15_000)
+
   it('runs the real chat and agent loop, persists the answer, and does not repeat a duplicate', async () => {
     const events: string[] = []
     const input = { db, accountId: 'test-account', taskId: 'real-loop', prompt: 'Hello from the isolated test', baseUrl, onEvent: (event: { type: string }) => events.push(event.type) }
