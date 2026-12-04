@@ -683,10 +683,7 @@
             :rows="inputHeight > 0 ? undefined : 1"
             :disabled="chatStore.isLoading && !appStore.busyInputMode"
             @input="onInputTrigger"
-            @keydown.enter.exact="onInputEnter"
-            @keydown.up="historyPrev"
-            @keydown.down="historyNext"
-            @keydown="onTriggerKeydown"
+            @keydown="onChatKeydown"
             class="chat-input"
             :class="{ 'chat-input-fixed': inputHeight > 0 }"
             :style="inputHeight > 0 ? { '--chat-input-h': inputHeight + 'px' } : undefined"
@@ -2210,6 +2207,13 @@ function ensureApiKey(): boolean {
   nMessage.warning(t('chat.sendConfigFirst'))
   router.push('/models')
   return false
+}
+
+function onChatKeydown(event: KeyboardEvent) {
+  if (event.key === 'Enter' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) onInputEnter(event)
+  if (event.key === 'ArrowUp') historyPrev(event)
+  if (event.key === 'ArrowDown') historyNext(event)
+  onTriggerKeydown(event)
 }
 
 function onWelcomeEnter(event: KeyboardEvent) {

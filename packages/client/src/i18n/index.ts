@@ -352,6 +352,7 @@ export const messages = {
       yearAgo: '年前',
     },
     chat: {
+      plusSkillLibSuffix: '库',
       copy: '复制',
       copied: '已复制',
       tokensEstimated: '模型未返回用量，此数字按字符数估算（约 0.6 token/字符），不是真实用量',
@@ -873,7 +874,6 @@ export const messages = {
     },
     settings: {
       noAccountInfo: '未登录',
-      plusSkillLibSuffix: '库',
       themeLight: '浅色',
       themeDark: '深色',
       langZh: '中文',
@@ -2149,6 +2149,7 @@ export const messages = {
       yearAgo: 'y ago',
     },
     chat: {
+      plusSkillLibSuffix: ' library',
       copy: 'Copy',
       copied: 'Copied',
       tokensEstimated: 'The model returned no usage data, so this number is estimated from character count (~0.6 tokens/char) — not a measured value',
@@ -2669,7 +2670,6 @@ export const messages = {
     },
     settings: {
       noAccountInfo: 'Not signed in',
-      plusSkillLibSuffix: ' library',
       themeLight: 'Light',
       themeDark: 'Dark',
       langZh: '中文',
