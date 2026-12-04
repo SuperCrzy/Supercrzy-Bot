@@ -19,6 +19,7 @@ const STATUS_KEY: Record<string, string> = {
   '待机': 'aiBrowser.idle',
   '原生视图 · 人机共用': 'aiBrowser.nativeShared',
   '导航中': 'aiBrowser.navigating',
+  '操作中': 'aiBrowser.working',
   '失败': 'aiBrowser.failed',
   '实时': 'aiBrowser.live',
   '断开': 'aiBrowser.disconnected',
@@ -44,9 +45,9 @@ const emit = defineEmits<{
 const {
   browserStatus, browserFailHint, browserUrl, browserUrlInput,
   browserScreenshotBase64, browserLoading, browserLog,
-  browserTypeText, browserClickText, browserNative, browserNativeReady, browserLayout,
+  browserTypeText, browserClickText, browserNative, browserNativeReady, browserNativeShowFailed, browserLayout,
   browserCanvasEl, browserDom, browserDomMode, domFocusIndex,
-  goToUrl, refreshPage, browserGoBack, clickPage, onCanvasWheel,
+  goToUrl, refreshPage, browserGoBack, clickPage, onCanvasWheel, retryNativeView,
   doType, doKey, doClickText, keyButtons, clickElem, focusElem, isEditable,
 } = useAiBrowser({
   sessionId: () => props.sessionId,
@@ -57,9 +58,9 @@ const {
 <template>
   <!-- `fullscreen` 只在移动端生效（见样式末尾的 @media）：放大 = 画面整页铺满，
        而不是原来"面板加宽到 92%"。桌面端 maximized 的语义保持不变。 -->
-  <div v-show="active" class="tab-content browser-tab" :class="{ fullscreen: maximized }">
+  <div v-show="active" class="tab-content browser-tab" :class="{ fullscreen: maximized }" :aria-busy="browserLoading">
     <div class="browser-live">
-      <span class="browser-live-dot" :class="{ active: browserStatus === '实时' || browserStatus === '原生视图 · 人机共用', busy: browserStatus === '导航中' || browserStatus === '刷新中', error: browserStatus === '失败' || browserStatus === '断开' || browserStatus === '动作失败' }" />
+      <span class="browser-live-dot" :class="{ active: browserStatus === '实时' || browserStatus === '原生视图 · 人机共用', busy: browserStatus === '导航中' || browserStatus === '刷新中' || browserStatus === '操作中', error: browserStatus === '失败' || browserStatus === '断开' || browserStatus === '动作失败' }" />
       <span class="browser-live-text">{{ statusText(browserStatus) }}</span>
     </div>
     <div class="browser-url-row">
@@ -76,7 +77,7 @@ const {
       <button class="browser-ico" @click="refreshPage" :disabled="browserLoading" :title="t('aiBrowser.refresh')" :aria-label="t('aiBrowser.refresh')">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
       </button>
-      <button class="browser-ico" @click="browserGoBack" :title="t('aiBrowser.back')" :aria-label="t('aiBrowser.back')">
+      <button class="browser-ico" @click="browserGoBack" :disabled="browserLoading" :title="t('aiBrowser.back')" :aria-label="t('aiBrowser.back')">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
       </button>
       <button class="browser-maxbtn" @click="emit('update:maximized', !maximized)" :title="maximized ? t('aiBrowser.restorePanel') : t('aiBrowser.maximize')" :aria-label="maximized ? t('aiBrowser.restorePanel') : t('aiBrowser.maximize')">
@@ -96,15 +97,16 @@ const {
              人直接在真网页里打字点击，AI 那边天生看得到（同一份 DOM）。
              这个 div 的唯一职责是"把矩形量出来"。 -->
         <div v-if="browserNative" class="browser-native-slot">
-          <span class="browser-placeholder" :class="{ loading: !browserNativeReady }">
+          <span v-if="!browserNativeShowFailed" class="browser-placeholder" :class="{ loading: !browserNativeReady }">
             {{ browserNativeReady ? '' : t('aiBrowser.mounting') }}
           </span>
+          <button v-else class="bc-btn" @click="retryNativeView">{{ t('nav.retry') }}</button>
         </div>
         <!-- 结构化模式（手机）：没有像素。后端给的是页面正文 + 可点元素，
              这里用 HTML 重画一份简版页面 —— 不占额外屏幕、不受前后台影响、点/填都按元素序号走。 -->
         <div v-else-if="browserDomMode" class="browser-dom">
           <div v-if="!browserDom" class="browser-placeholder" :class="{ loading: browserLoading }">
-            {{ browserLoading ? t('aiBrowser.navigatingHint') : t('aiBrowser.ready') }}
+            {{ browserLoading ? t(browserStatus === '导航中' || browserStatus === '刷新中' ? 'aiBrowser.navigatingHint' : 'aiBrowser.workingHint') : t('aiBrowser.ready') }}
           </div>
           <template v-else>
             <div class="bd-page">
@@ -128,7 +130,7 @@ const {
                 :key="e.i"
                 class="bd-el"
                 :class="{ on: domFocusIndex === e.i, field: isEditable(e) }"
-                :disabled="e.disabled"
+                :disabled="e.disabled || browserLoading"
                 @click="focusElem(e.i)"
               >
                 <span class="bd-tag">{{ e.tag }}</span>
@@ -151,7 +153,7 @@ const {
             <div class="browser-hit-hint" v-if="browserScreenshotBase64">{{ t('aiBrowser.hitHint') }}</div>
           </div>
           <span v-else class="browser-placeholder" :class="{ loading: browserLoading }">
-            {{ browserLoading ? t('aiBrowser.navigatingHint') : t('aiBrowser.ready') }}
+            {{ browserLoading ? t(browserStatus === '导航中' || browserStatus === '刷新中' ? 'aiBrowser.navigatingHint' : 'aiBrowser.workingHint') : t('aiBrowser.ready') }}
           </span>
         </template>
         <p class="browser-fail" v-if="browserFailHint">{{ browserFailHint }}</p>
@@ -160,7 +162,7 @@ const {
            人在右栏能点、不能打字/滚动/回车，「自己接管一下」根本做不到。
            原生视图模式下这一整块**不需要**：那是真网页，人用真键盘鼠标即可。 -->
       <div class="browser-native-note" v-if="browserNative">
-        {{ t('aiBrowser.liveHint') }}
+        <template v-if="browserNativeReady">{{ t('aiBrowser.liveHint') }}</template>
       </div>
       <!-- 结构化模式的填字台：没有"回车提交"这种东西可依赖（DOM 模式下不做按键注入），
            所以只留一个"填入选中的那一栏"，顺序就是先点输入框、再填。 -->
@@ -172,7 +174,7 @@ const {
             :placeholder="t('aiBrowser.domPhType')"
             @keyup.enter="doType(false)"
           />
-          <button class="bc-btn primary" @click="doType(false)">{{ t('aiBrowser.domFillBtn') }}</button>
+          <button class="bc-btn primary" @click="doType(false)" :disabled="browserLoading">{{ t('aiBrowser.domFillBtn') }}</button>
         </div>
         <div class="bc-hint">{{ t('aiBrowser.domHint') }}</div>
       </div>
@@ -184,14 +186,15 @@ const {
             :placeholder="t('aiBrowser.phType')"
             @keyup.enter="doType(true)"
           />
-          <button class="bc-btn primary" @click="doType(true)" :title="t('aiBrowser.typeEnterTitle')">{{ t('aiBrowser.typeEnter') }}</button>
-          <button class="bc-btn" @click="doType(false)" :title="t('aiBrowser.typeOnlyTitle')">{{ t('aiBrowser.typeOnly') }}</button>
+          <button class="bc-btn primary" @click="doType(true)" :disabled="browserLoading" :title="t('aiBrowser.typeEnterTitle')">{{ t('aiBrowser.typeEnter') }}</button>
+          <button class="bc-btn" @click="doType(false)" :disabled="browserLoading" :title="t('aiBrowser.typeOnlyTitle')">{{ t('aiBrowser.typeOnly') }}</button>
         </div>
         <div class="bc-row">
           <button
             v-for="k in keyButtons"
             :key="k.key"
             class="bc-btn key"
+            :disabled="browserLoading"
             :title="t(k.titleKey)"
             @click="doKey(k.key)"
           >{{ k.key === 'Enter' ? t('aiBrowser.keyEnter') : k.label }}</button>
@@ -203,7 +206,7 @@ const {
             :placeholder="t('aiBrowser.phClick')"
             @keyup.enter="doClickText"
           />
-          <button class="bc-btn" @click="doClickText" :title="t('aiBrowser.clickTextTitle')">{{ t('aiBrowser.clickText') }}</button>
+          <button class="bc-btn" @click="doClickText" :disabled="browserLoading" :title="t('aiBrowser.clickTextTitle')">{{ t('aiBrowser.clickText') }}</button>
         </div>
       </div>
     </div>

@@ -58,6 +58,44 @@ const mkPage = (url: string) => ({
 })
 
 describe('browser action failures', () => {
+  it('does not report a click as failed solely because reading the new page title failed', async () => {
+    process.env.BROWSER_MODE = 'attach'
+    const click = vi.fn(async () => {})
+    const loc = { evaluate: async () => ({ tag: 'BUTTON' }), click }
+    mocks.setPages([{ ...mkPage('https://old.example/'), getByText: () => ({ first: () => loc }), title: async () => { throw new Error('navigation in progress') } }])
+    const result = await browserSession(browserKey('click-title-error')).clickText('提交')
+    expect(click).toHaveBeenCalledOnce()
+    expect(result).toMatchObject({ ok: true })
+  })
+  it('propagates page inspection errors rather than reporting an empty page', async () => {
+    process.env.BROWSER_MODE = 'attach'
+    mocks.setPages([{ ...mkPage('https://old.example/'), evaluate: async () => { throw new Error('page disconnected') } }])
+    await expect(browserSession(browserKey('inspect-failure')).interactive()).rejects.toThrow('page disconnected')
+  })
+  it('does not type into an unrelated focus when the named field is missing', async () => {
+    process.env.BROWSER_MODE = 'attach'
+    const type = vi.fn()
+    const missing = { first: () => ({ count: async () => 0 }) }
+    mocks.setPages([{ ...mkPage('https://old.example/'), getByPlaceholder: () => missing, getByRole: () => missing, keyboard: { type } }])
+    const result = await browserSession(browserKey('missing-field')).typeText('secret', '搜索')
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('未找到输入框') })
+    expect(type).not.toHaveBeenCalled()
+  })
+  it('does not type when there is no editable focused field', async () => {
+    process.env.BROWSER_MODE = 'attach'
+    const type = vi.fn()
+    mocks.setPages([{ ...mkPage('https://old.example/'), evaluate: async () => false, keyboard: { type } }])
+    const result = await browserSession(browserKey('no-focus')).typeText('secret')
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('当前焦点') })
+    expect(type).not.toHaveBeenCalled()
+  })
+  it('types when an editable field is focused', async () => {
+    process.env.BROWSER_MODE = 'attach'
+    const type = vi.fn(async () => {})
+    mocks.setPages([{ ...mkPage('https://old.example/'), evaluate: async () => true, keyboard: { type } }])
+    expect(await browserSession(browserKey('focused-field')).typeText('hello')).toEqual({ ok: true })
+    expect(type).toHaveBeenCalledWith('hello')
+  })
   it('reports navigation failure even when the previous page remains open', async () => {
     process.env.BROWSER_MODE = 'attach'
     mocks.setPages([{ ...mkPage('https://old.example/'), goto: async () => { throw new Error('navigation rejected') } }])

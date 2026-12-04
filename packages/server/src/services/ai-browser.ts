@@ -9,6 +9,7 @@ import { existsSync } from 'fs'
 import net from 'node:net'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { createHash } from 'node:crypto'
 
 const execFileP = promisify(execFile)
 import { BROWSER_START_PAGE_PATH } from './ai-browser-start-page'
@@ -736,6 +737,32 @@ async function readText(k: string, maxChars = 20000) {
   const info = await p.evaluate(fn as any, maxChars)
   return { url: p.url(), title: (info as any)?.title || '', text: (info as any)?.text || '' }
 }
+async function readTextPage(k: string, offset: number, limit: number) {
+  const s = sess(k); const p = await getPage(s)
+  const info = await p.evaluate(() => {
+    const selectors = ['article', 'main', '#content', '.article-content', '.post-content', '.article', '.content']
+    let text = ''
+    for (const selector of selectors) {
+      const candidate = (document.querySelector(selector) as HTMLElement | null)?.innerText?.trim() || ''
+      if (candidate.length > 80) { text = candidate; break }
+    }
+    if (!text) text = document.body?.innerText?.trim() || ''
+    let end = Math.min(text.length, 1_000_000)
+    if (end < text.length && end > 0 && text.charCodeAt(end - 1) >= 0xD800 && text.charCodeAt(end - 1) <= 0xDBFF && text.charCodeAt(end) >= 0xDC00 && text.charCodeAt(end) <= 0xDFFF) end--
+    return { url: location.href, title: document.title || '', text: text.slice(0, end), total: text.length }
+  })
+  const version = createHash('sha256').update(JSON.stringify([info.url, info.total, info.text])).digest('hex')
+  const isHigh = (code: number) => code >= 0xD800 && code <= 0xDBFF
+  const isLow = (code: number) => code >= 0xDC00 && code <= 0xDFFF
+  if (offset > 0 && isHigh(info.text.charCodeAt(offset - 1)) && isLow(info.text.charCodeAt(offset))) throw new Error('读取位置位于字符中间，请使用上次返回的 offset')
+  let end = Math.min(offset + limit, info.text.length)
+  if (end > offset && end < info.text.length && isHigh(info.text.charCodeAt(end - 1)) && isLow(info.text.charCodeAt(end))) {
+    // If the next character alone needs two UTF-16 units, return both so the
+    // cursor can advance. Otherwise leave it intact for the next segment.
+    end = end - offset === 1 ? end + 1 : end - 1
+  }
+  return { url: info.url, title: info.title, text: info.text.slice(offset, end), total: info.total, available: info.text.length, version }
+}
 async function evalJS<A>(k: string, bodySrc: string, arg?: A): Promise<unknown> {
   const s = sess(k); const p = await getPage(s); const fn = new Function('arg', bodySrc) // eslint-disable-line no-new-func
   try { return await p.evaluate(fn as any, arg) } catch { return null }
@@ -743,31 +770,43 @@ async function evalJS<A>(k: string, bodySrc: string, arg?: A): Promise<unknown> 
 
 // ---------- 动作层（per key） ----------
 export interface BrowserActionResult { ok: boolean; url?: string; title?: string; error?: string }
-async function clickAt(k: string, x: number, y: number): Promise<BrowserActionResult> { try { const s = sess(k); const p = await getPage(s); await p.mouse.click(x, y); return { ok: true, url: p.url(), title: (await p.title()) || '' } } catch (e: any) { return { ok: false, error: e.message } } }
+async function clickAt(k: string, x: number, y: number): Promise<BrowserActionResult> { try { const s = sess(k); const p = await getPage(s); await p.mouse.click(x, y); return { ok: true, url: p.url(), title: await p.title().catch(() => '') } } catch (e: any) { return { ok: false, error: e.message } } }
 async function clickText(k: string, text: string) {
   try {
     const s = sess(k); const p = await getPage(s)
     const loc = p.getByText(text, { exact: false }).first()
     const el = await loc.evaluate((n) => { let node = n as HTMLElement; for (let i = 0; node && i < 4; i++) { if (node.closest && node.closest('a,button,input,select,textarea,[role=button],[onclick]')) return { tag: (node.closest('a,button,input,select,textarea,[role=button],[onclick]') as HTMLElement).tagName }; node = node.parentElement as HTMLElement } return null }).catch(() => null)
-    if (el) { await loc.click(); return { ok: true, url: p.url(), title: (await p.title()) || '' } }
+    if (el) { await loc.click(); return { ok: true, url: p.url(), title: await p.title().catch(() => '') } }
     const box = await loc.boundingBox(); if (box) { await p.mouse.click(box.x + box.width / 2, box.y + box.height / 2); return { ok: true } }
     return { ok: false, error: `未能定位可点元素: "${text}"` }
   } catch (e: any) { return { ok: false, error: e.message } }
 }
 async function typeText(k: string, text: string, into?: string) {
   try { const s = sess(k); const p = await getPage(s)
-    if (into) { const l = p.getByPlaceholder(into).first(); if (await l.count()) { await l.fill(text); return { ok: true } } const r = p.getByRole('textbox', { name: into }).first(); if (await r.count()) { await r.fill(text); return { ok: true } } }
-    await p.keyboard.press('Escape'); await p.keyboard.type(text); return { ok: true }
+    if (into) {
+      const l = p.getByPlaceholder(into).first(); if (await l.count()) { await l.fill(text); return { ok: true } }
+      const r = p.getByRole('textbox', { name: into }).first(); if (await r.count()) { await r.fill(text); return { ok: true } }
+      return { ok: false, error: `未找到输入框: "${into}"` }
+    }
+    const editable = await p.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null
+      if (!el) return false
+      if (el.isContentEditable) return true
+      if (el instanceof HTMLTextAreaElement) return !el.disabled && !el.readOnly
+      if (el instanceof HTMLInputElement) return !el.disabled && !el.readOnly && ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].includes(el.type)
+      return false
+    })
+    if (!editable) return { ok: false, error: '当前焦点不是可输入的文本框' }
+    await p.keyboard.type(text); return { ok: true }
   } catch (e: any) { return { ok: false, error: e.message } }
 }
 async function pressKey(k: string, keyName: string) { try { const s = sess(k); const pp = await getPage(s); await pp.keyboard.press(keyName); return { ok: true } } catch (e: any) { return { ok: false, error: e.message } } }
 async function scroll(k: string, dy: number) { try { const s = sess(k); const p = await getPage(s); await p.mouse.wheel(0, dy); return { ok: true } } catch (e: any) { return { ok: false, error: e.message } } }
 async function back(k: string) { try { const s = sess(k); const p = await getPage(s); if (p.url().startsWith('http')) await p.goBack({ timeout: 15000 }); return { ok: true, url: p.url() } } catch (e: any) { return { ok: false, error: e.message } } }
 async function listInteractive(k: string): Promise<string[]> {
-  try { const s = sess(k); const p = await getPage(s)
+  const s = sess(k); const p = await getPage(s)
     const fn = new Function(`var se=[];var qs='button,a,input[type=text],input[type=search],input:not([type]),textarea,select,[role=button],[role=link]';var n=document.querySelectorAll(qs);for(var i=0;i<n.length&&se.length<40;i++){var el=n[i];if(!el.offsetParent)continue;var tag=el.tagName.toLowerCase();var t=(el.innerText||el.value||el.getAttribute('placeholder')||el.getAttribute('aria-label')||'').trim().slice(0,30);if(!t)continue;var r=el.getBoundingClientRect();se.push(tag+' | '+(el.tagName.toLowerCase()==='a'?el.href:el.value||'')+' | '+t+' | '+Math.round(r.x)+','+Math.round(r.y));}return se;`) // eslint-disable-line
-    return ((await p.evaluate(fn as any)) || []) as string[]
-  } catch { return [] }
+  return ((await p.evaluate(fn as any)) || []) as string[]
 }
 function lastOf(k: string) { return sess(k).last }
 function waitLatest(k: string, afterTs: number, timeoutMs = 15000): Promise<BrowserSnapshot | null> {
@@ -840,6 +879,7 @@ export interface BrowserSessionHandle {
   screenshot(): Promise<BrowserSnapshot>
   refresh(): Promise<BrowserSnapshot>
   read(maxChars?: number): Promise<{ url: string; title: string; text: string }>
+  readPage?(offset: number, limit: number): Promise<{ url: string; title: string; text: string; total: number; available: number; version: string }>
   evalJS<A>(src: string, arg?: A): Promise<unknown>
   clickAt(x: number, y: number): Promise<BrowserActionResult>
   clickText(t: string): Promise<any>
@@ -868,6 +908,7 @@ export function browserSession(key: string): BrowserSessionHandle {
     screenshot: () => shot(k),
     refresh: () => refresh(k),
     read: (m) => readText(k, m),
+    readPage: (offset, limit) => readTextPage(k, offset, limit),
     evalJS: (src, arg) => evalJS(k, src, arg),
     clickAt: (x, y) => clickAt(k, x, y),
     clickText: (t) => clickText(k, t),

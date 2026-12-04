@@ -171,6 +171,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
   // 原生视图都精确盖在量出来的那个矩形上。
   const browserNative = ref(false)
   const browserNativeReady = ref(false)
+  const browserNativeShowFailed = ref(false)
   const browserStartPageUrl = ref('')
   const browserCanvasEl = ref<HTMLElement | null>(null)
   const desktopBridge = () => (window as { supercrzyDesktop?: { browserView?: any } }).supercrzyDesktop?.browserView
@@ -216,14 +217,29 @@ export function useAiBrowser(opts: AiBrowserOptions) {
       // 首次 show 才带起始页地址：之后每次 show 都带会把页面顶回起始页（见 browser-view-wiring.cjs）
       bridge.show({ bounds: rect, url: browserStartPageUrl.value }).then((st: { attached?: boolean; error?: string }) => {
         browserNativeReady.value = !!st?.attached
+        browserNativeShowFailed.value = !st?.attached
+        browserStatus.value = st?.attached ? '原生视图 · 人机共用' : '失败'
         if (st?.error) browserFailHint.value = String(st.error)
+        else if (st?.attached) browserFailHint.value = ''
       }).catch((e: unknown) => {
         browserNativeReady.value = false
+        browserNativeShowFailed.value = true
+        browserStatus.value = '失败'
         browserFailHint.value = '原生视图不可用：' + ((e as Error)?.message || String(e))
       })
     } else {
       bridge.bounds(rect)
     }
+  }
+
+  function retryNativeView() {
+    if (!browserNative.value || !opts.active()) return
+    browserNativeShowFailed.value = false
+    browserStatus.value = '操作中'
+    browserFailHint.value = ''
+    nativeShown = false
+    lastSentRect = ''
+    syncNativeBounds()
   }
 
   function startNativeSync() {
@@ -348,8 +364,10 @@ export function useAiBrowser(opts: AiBrowserOptions) {
   }
 
   async function doAct(body: Record<string, unknown>) {
+    if (browserLoading.value) return false
     const generation = sessionGeneration
     browserLoading.value = true
+    browserStatus.value = '操作中'
     try {
       const r = await fetch('/api/collab/browser/act', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, bkHdr()), body: JSON.stringify(body) })
       if (generation !== sessionGeneration) return false
@@ -366,7 +384,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
           return false
         }
         browserFailHint.value = ''
-        if (browserStatus.value === '动作失败' || browserStatus.value === '失败' || browserStatus.value === '断开') {
+        if (browserStatus.value === '操作中' || browserStatus.value === '动作失败' || browserStatus.value === '失败' || browserStatus.value === '断开') {
           browserStatus.value = browserNative.value ? '原生视图 · 人机共用' : '实时'
         }
         browserLoading.value = false
@@ -383,6 +401,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
   const browserClickMode = ref<'auto' | 'off'>('auto')
 
   async function clickPage(e: MouseEvent) {
+    if (browserLoading.value) return
     const t = e.target as HTMLElement
     const img = t.closest('img')
     if (!img) return
@@ -399,6 +418,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
     if (generation === sessionGeneration) browserLog.value.push(ok ? `点击 ${x},${y}` : `点击 ${x},${y} 失败`)
   }
   async function browserGoBack() {
+    if (browserLoading.value) return
     const generation = sessionGeneration
     const ok = await doAct({ action: 'back' })
     if (generation === sessionGeneration) browserLog.value.push(ok ? '后退' : '后退失败')
@@ -408,6 +428,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
   // 后端这 4 个动作早就实现了（routes/collab.ts 的 /browser/act），前端一直没接 →
   // 人在右栏只能点、不能打字、不能滚动，"自己接管一下"根本做不到。
   async function doType(withEnter: boolean) {
+    if (browserLoading.value) return
     const text = browserTypeText.value
     if (!text) return
     const generation = sessionGeneration
@@ -431,6 +452,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
     if (ok && browserTypeText.value === text) browserTypeText.value = ''
   }
   async function doKey(key: string) {
+    if (browserLoading.value) return
     const generation = sessionGeneration
     const ok = await doAct({ action: 'key', key })
     if (generation === sessionGeneration) browserLog.value.push(ok ? `按键 ${key}` : `按键 ${key} 失败`)
@@ -443,6 +465,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
    * 点完顺手刷新一帧：点了链接页面就换了，不刷会把旧页面的元素继续挂在侧栏上。
    */
   async function clickElem(i: number) {
+    if (browserLoading.value) return
     const generation = sessionGeneration
     domFocusIndex.value = i
     const el = browserDom.value?.elements.find((e) => e.i === i)
@@ -478,6 +501,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
   }
 
   async function doClickText() {
+    if (browserLoading.value) return
     const text = browserClickText.value.trim()
     if (!text) return
     const original = browserClickText.value
@@ -619,14 +643,14 @@ export function useAiBrowser(opts: AiBrowserOptions) {
     browserStatus, browserFailHint, browserUrl, browserUrlInput,
     browserScreenshotBase64, browserLoading, browserLog, browserViewport,
     browserTypeText, browserClickText, browserClickMode,
-    browserNative, browserNativeReady, browserLayout, browserCanvasEl,
+    browserNative, browserNativeReady, browserNativeShowFailed, browserLayout, browserCanvasEl,
     // DOM 模式（手机）
     browserDom, browserDomMode, domFocusIndex,
     // 动作
     goToUrl, refreshPage, browserGoBack, clickPage, onCanvasWheel,
     doType, doKey, doClickText, doAct, detectBrowserMode,
     clickElem, focusElem, isEditable,
-    startNativeSync, stopNativeSync, syncNativeBounds,
+    startNativeSync, stopNativeSync, syncNativeBounds, retryNativeView,
     // 常量
     keyButtons,
   }

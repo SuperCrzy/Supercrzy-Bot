@@ -19,6 +19,23 @@ function mountBrowser(sessionId = () => 'session-a', active = () => false) {
 }
 
 describe('AI browser manual actions', () => {
+  it('does not send duplicate typing while the first request is pending', async () => {
+    let finish!: (r: Response) => void
+    const fetchMock = vi.fn((url: string) => url.endsWith('/act')
+      ? new Promise<Response>(resolve => { finish = resolve })
+      : Promise.resolve(new Response('{}')))
+    vi.stubGlobal('fetch', fetchMock)
+    const browser = mountBrowser()
+    browser.browserTypeText.value = '只输入一次'
+    const first = browser.doType(false)
+    expect(browser.browserStatus.value).toBe('操作中')
+    await browser.doType(false)
+    expect(fetchMock.mock.calls.filter(call => String(call[0]).endsWith('/act'))).toHaveLength(1)
+    finish(new Response(JSON.stringify({ result: { ok: true } })))
+    await first
+    expect(browser.browserStatus.value).toBe('实时')
+    expect(browser.browserTypeText.value).toBe('')
+  })
   it('treats a negative action result without an error string as failure', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(url.endsWith('/act') ? { result: { ok: false } } : {}))))
     const browser = mountBrowser()
@@ -239,5 +256,37 @@ describe('AI browser manual actions', () => {
     app = undefined
     await vi.advanceTimersByTimeAsync(20_000)
     expect(polls()).toBe(2)
+  })
+})
+
+
+describe('native browser recovery', () => {
+  it('retries a failed native view mount', async () => {
+    vi.useFakeTimers()
+    const show = vi.fn().mockResolvedValueOnce({ attached: false, error: 'temporarily unavailable' }).mockResolvedValueOnce({ attached: true })
+    const bridge = { show, hide: vi.fn().mockResolvedValue({}), bounds: vi.fn(), state: vi.fn().mockResolvedValue({}) }
+    Object.defineProperty(window, 'supercrzyDesktop', { configurable: true, value: { browserView: bridge } })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ mode: 'attach', startPageUrl: 'http://127.0.0.1:3000/start' }))))
+    try {
+      const browser = mountBrowser(() => 'session-a', () => true)
+      const canvas = document.createElement('div')
+      canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 } as DOMRect)
+      browser.browserCanvasEl.value = canvas
+      await browser.detectBrowserMode()
+      browser.syncNativeBounds()
+      await Promise.resolve()
+      expect(show).toHaveBeenCalledTimes(1)
+      expect(browser.browserNativeShowFailed.value).toBe(true)
+      expect(browser.browserStatus.value).toBe('失败')
+      browser.retryNativeView()
+      await Promise.resolve()
+      expect(show).toHaveBeenCalledTimes(2)
+      expect(browser.browserNativeReady.value).toBe(true)
+      expect(browser.browserStatus.value).toBe('原生视图 · 人机共用')
+      expect(browser.browserFailHint.value).toBe('')
+    } finally {
+      app?.unmount(); app = undefined
+      delete (window as any).supercrzyDesktop
+    }
   })
 })
