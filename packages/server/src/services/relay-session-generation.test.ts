@@ -65,6 +65,11 @@ describe('relay login session boundary', () => {
       state.callbacks.get('new')!({ type: 'completed', taskId: 'new', sessionId: 'new-session' })
       await waitFor(() => received.length > 0)
       expect(received.map((message) => message.params.taskId)).toEqual(['new'])
+      // An oversized inbound frame is rejected by the actual ws receiver and
+      // cannot dispatch a prompt before the connection closes.
+      sockets[1].send(JSON.stringify({ method: 'session/prompt', params: { taskId: 'oversized', text: 'x'.repeat(1_048_576) } }))
+      await waitFor(() => sockets[1].readyState === WebSocket.CLOSED)
+      expect(state.callbacks.has('oversized')).toBe(false)
     } finally {
       stopRelayClient()
       for (const socket of sockets) socket.terminate()

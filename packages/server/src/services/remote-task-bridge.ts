@@ -4,6 +4,8 @@ import { registerRemoteRun, requestRemoteRunStop } from './remote-run-control'
 
 type Db = Database.Database
 type EventSink = (event: { type: string; taskId: string; sessionId: string; [key: string]: unknown }) => void
+const MAX_REMOTE_EVENT_CHARS = 2_000_000
+const MAX_REMOTE_ANSWER_CHARS = 1_000_000
 
 function ensureRemoteRunsTable(db: Db): void {
   db.exec(`CREATE TABLE IF NOT EXISTS remote_bridge_runs (
@@ -110,6 +112,8 @@ export async function runRemoteTask(options: {
   let content = ''
   let finalContent = ''
   let completed = false
+  let doneSeen = false
+  let transportInterrupted = false
   let failed = false
   let dispatched = false
   let failure = ''
@@ -129,17 +133,26 @@ export async function runRemoteTask(options: {
     let buffer = ''
     let eventName = ''
     let dataLines: string[] = []
+    let dataLength = 0
+    let oversized = false
     const dispatchEvent = () => {
       if (!dataLines.length) { eventName = ''; return }
       const name = eventName || 'message'
       const rawData = dataLines.join('\n')
       eventName = ''
       dataLines = []
+      dataLength = 0
       let data: Record<string, unknown>
       try { data = JSON.parse(rawData) } catch { return }
       if (!data || typeof data !== 'object' || Array.isArray(data)) return
-      if (name === 'content_chunk' && typeof data.text === 'string') content += data.text
-      if (name === 'content' && typeof data.content === 'string') finalContent = data.content
+      if (name === 'content_chunk' && typeof data.text === 'string') {
+        if (content.length + data.text.length > MAX_REMOTE_ANSWER_CHARS) throw new Error('remote_answer_too_large')
+        content += data.text
+      }
+      if (name === 'content' && typeof data.content === 'string') {
+        if (data.content.length > MAX_REMOTE_ANSWER_CHARS) throw new Error('remote_answer_too_large')
+        finalContent = data.content
+      }
       // The Agent also emits recoverable warnings as `error`. The final task
       // state and checkpoint events, not an isolated warning, decide outcome.
       if (name === 'error' && typeof data.message === 'string') failure = data.message
@@ -147,10 +160,11 @@ export async function runRemoteTask(options: {
       if (name === 'task_state' && ['completed', 'failed', 'cancelled', 'paused'].includes(String(data.status))) {
         finalState = data.status as typeof finalState
       }
-      if (name === 'done') completed = data.finished !== false
+      if (name === 'done') { doneSeen = true; completed = data.finished !== false }
       emit('sse', { event: name, payload: data })
     }
     const consumeLine = (line: string) => {
+      if (line.length > MAX_REMOTE_EVENT_CHARS) throw new Error('remote_event_too_large')
       if (!line) { dispatchEvent(); return }
       if (line.startsWith(':')) return
       const colon = line.indexOf(':')
@@ -158,15 +172,31 @@ export async function runRemoteTask(options: {
       let value = colon < 0 ? '' : line.slice(colon + 1)
       if (value.startsWith(' ')) value = value.slice(1)
       if (field === 'event') eventName = value
-      if (field === 'data') dataLines.push(value)
+      if (field === 'data') {
+        dataLength += value.length + 1
+        if (dataLength > MAX_REMOTE_EVENT_CHARS) throw new Error('remote_event_too_large')
+        dataLines.push(value)
+      }
     }
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
+      // Keep the run registered until its response ends: a stop request is not
+      // proof that a tool has stopped. Drain without buffering after overflow.
+      if (oversized) continue
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split('\n')
       buffer = lines.pop() || ''
-      for (const line of lines) consumeLine(line.replace(/\r$/, ''))
+      try {
+        for (const line of lines) consumeLine(line.replace(/\r$/, ''))
+        if (buffer.length > MAX_REMOTE_EVENT_CHARS) throw new Error('remote_event_too_large')
+      } catch (error) {
+        oversized = true
+        transportInterrupted = true
+        failure = error instanceof Error ? error.message : 'remote_stream_too_large'
+        buffer = ''; dataLines = []; dataLength = 0
+        requestRemoteRunStop(accountId, taskId)
+      }
     }
     // EOF does not terminate an SSE event. An incomplete terminal event must
     // not turn an interrupted run into a claimed success.
@@ -174,9 +204,13 @@ export async function runRemoteTask(options: {
     // A broken transport after dispatch does not prove the agent failed:
     // tools may already have changed external state. Never suggest a retry is safe.
     if (!dispatched) failed = true
+    transportInterrupted = true
     failure = error instanceof Error ? error.message : String(error)
   }
-  const status = failed ? 'failed' : finalState || (completed ? 'completed' : 'interrupted')
+  // A terminal task_state can precede the actual end of the Agent stream.
+  // A broken stream, missing done, or explicit unfinished done is not proof
+  // of success or of a clean cancellation.
+  const status = failed ? 'failed' : transportInterrupted || !doneSeen ? 'interrupted' : finalState === 'completed' ? (completed ? 'completed' : 'interrupted') : finalState || (completed ? 'completed' : 'interrupted')
   const answer = finalContent || content || (failed ? `任务执行失败：${failure}` : '')
   db.transaction(() => {
     if (answer) db.prepare("INSERT INTO messages (id, session_id, role, content) VALUES (?, ?, 'assistant', ?)")

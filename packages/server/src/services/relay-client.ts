@@ -22,6 +22,9 @@ import { requestAllRemoteRunsStop } from './remote-run-control'
 
 const RECONNECT_BASE_MS = 1000
 const RECONNECT_MAX_MS = 30_000
+// Inbound messages are task/control envelopes (prompts are capped at 32k).
+// Keep a generous protocol margin without accepting ws's 100 MiB default.
+const RELAY_MAX_INBOUND_BYTES = 1024 * 1024
 
 interface RelayConfig {
   relayUrl: string // e.g. wss://relay.supercrzy.com
@@ -221,7 +224,7 @@ function dialWorkspace(conn: WorkspaceConnection): void {
 function openWs(url: string, onOpen: () => void, onMessage: (raw: string) => void, expiresAt?: number): void {
   let socket: WebSocket
   try {
-    socket = new WebSocket(url)
+    socket = new WebSocket(url, { maxPayload: RELAY_MAX_INBOUND_BYTES })
     ws = socket
   } catch (e) {
     scheduleReconnect()

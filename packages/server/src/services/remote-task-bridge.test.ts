@@ -3,7 +3,7 @@ import Database from 'better-sqlite3'
 import { createServer } from 'node:http'
 import { spawnSync } from 'node:child_process'
 import { cancelRemoteTask, recoverDeadRemoteRuns, reserveRemoteTask, runRemoteTask } from './remote-task-bridge'
-import { requestAllRemoteRunsStop } from './remote-run-control'
+import { isRemoteRunStopRequested, requestAllRemoteRunsStop } from './remote-run-control'
 import { clearStop, isStopRequested } from './agent'
 
 let db: Database.Database
@@ -45,6 +45,49 @@ describe('remote task bridge', () => {
     const result = await runRemoteTask({ db, accountId: 'account-a', taskId: 'truncated', prompt: 'work', baseUrl: 'http://localhost', fetcher, onEvent: () => {} })
     expect(result.status).toBe('interrupted')
     expect(db.prepare("SELECT content FROM messages WHERE role = 'assistant'").get()).toEqual({ content: 'partial' })
+  })
+
+  it.each([
+    ['missing done after completed state', 'event: task_state\ndata: {"status":"completed"}\n\n'],
+    ['unfinished done after completed state', 'event: task_state\ndata: {"status":"completed"}\n\nevent: done\ndata: {"finished":false}\n\n'],
+    ['missing done after cancelled state', 'event: task_state\ndata: {"status":"cancelled"}\n\n'],
+  ])('does not claim a terminal result for %s', async (_label, stream) => {
+    const result = await runRemoteTask({ db, accountId: 'account-a', taskId: 'uncertain', prompt: 'work', baseUrl: 'http://localhost', fetcher: vi.fn(async () => new Response(stream)), onEvent: () => {} })
+    expect(result.status).toBe('interrupted')
+  })
+  it('does not claim completion if the transport breaks after done', async () => {
+    const stream = new ReadableStream<Uint8Array>({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('event: task_state\ndata: {"status":"completed"}\n\nevent: done\ndata: {"finished":true}\n\n'))
+      setTimeout(() => controller.error(new Error('network lost')), 0)
+    } })
+    const result = await runRemoteTask({ db, accountId: 'account-a', taskId: 'broken-after-done', prompt: 'work', baseUrl: 'http://localhost', fetcher: vi.fn(async () => new Response(stream)), onEvent: () => {} })
+    expect(result.status).toBe('interrupted')
+  })
+  it('limits oversized stream events and does not report success', async () => {
+    const stream = `event: content_chunk\ndata: {"text":"${'x'.repeat(2_000_001)}"}\n\nevent: done\ndata: {"finished":true}\n\n`
+    const events: Array<{ type: string; event?: unknown }> = []
+    const result = await runRemoteTask({ db, accountId: 'account-a', taskId: 'large-frame', prompt: 'work', baseUrl: 'http://localhost', fetcher: vi.fn(async () => new Response(stream)), onEvent: event => events.push(event) })
+    expect(result.status).toBe('interrupted')
+    expect(events.some(event => event.event === 'content_chunk')).toBe(false)
+    expect(db.prepare("SELECT COUNT(*) AS count FROM messages WHERE role = 'assistant'").get()).toEqual({ count: 0 })
+  })
+  it('bounds accumulated output across individually small events', async () => {
+    const event = `event: content_chunk\ndata: ${JSON.stringify({ text: 'x'.repeat(600_000) })}\n\n`
+    const result = await runRemoteTask({ db, accountId: 'account-a', taskId: 'large-answer', prompt: 'work', baseUrl: 'http://localhost', fetcher: vi.fn(async () => new Response(`${event}${event}event: done\ndata: {"finished":true}\n\n`)), onEvent: () => {} })
+    expect(result.status).toBe('interrupted')
+    const row = db.prepare("SELECT length(content) AS size FROM messages WHERE role = 'assistant'").get() as { size: number }
+    expect(row.size).toBe(600_000)
+  })
+  it('requests the agent to stop and keeps the run registered while draining an oversized stream', async () => {
+    let streamController!: ReadableStreamDefaultController<Uint8Array>
+    let sessionId = ''
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { streamController = controller } })
+    const task = runRemoteTask({ db, accountId: 'account-a', taskId: 'overflow-live', prompt: 'work', baseUrl: 'http://localhost', fetcher: vi.fn(async () => new Response(stream)), onEvent: event => { if (event.type === 'started') sessionId = event.sessionId } })
+    streamController.enqueue(new TextEncoder().encode('x'.repeat(2_000_001)))
+    await vi.waitFor(() => expect(isRemoteRunStopRequested(sessionId)).toBe(true))
+    expect(db.prepare("SELECT status FROM remote_bridge_runs WHERE task_id = 'overflow-live'").get()).toEqual({ status: 'running' })
+    streamController.close()
+    expect((await task).status).toBe('interrupted')
   })
 
   it('parses multiline events across arbitrary UTF-8 and CRLF chunks', async () => {
