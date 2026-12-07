@@ -37,6 +37,36 @@ export const APP_VERSION: string = typeof __APP_VERSION__ === 'string' ? __APP_V
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.4.0',
+    date: '2026-12-07',
+    title: '文档能读了，长消息不再截断',
+    titleEn: 'Documents get read, long messages stop truncating',
+    features: [
+      '上传 PDF、Word、Excel 后 AI 能读到正文，不再只看到文件名；读不了的文件会明确告诉你，不再假装读过',
+      '输入超过 3000 字会自动转成文件，模型读全文而不是截断的预览；回复下方会显示它实际读了哪些部分，并说明「读过」不等于「理解」',
+      '右侧 AI 浏览器可以读取整页正文，长页面支持分段续读；页面在续读期间变了会要求从头读，不会把两个版本拼在一起',
+      '你在输入框里选的技能会真正生效，停用的技能不再出现在候选里',
+      '编辑或重发消息时附件会保留，编辑时新加的附件也会合并',
+    ],
+    featuresEn: [
+      'Uploaded PDF, Word and Excel files are now actually read instead of contributing only their file name; a file that cannot be parsed says so instead of pretending',
+      'Input over 3,000 characters becomes a file, and the model reads the whole thing rather than a truncated preview; the reply shows which parts were read and states that reading is not understanding',
+      'The AI browser can read a whole page, with segmented continuation that refuses to stitch together two versions of a changed page',
+      'The skill you pick in the composer is the skill that runs, and disabled skills no longer appear as candidates',
+      'Editing or resending a message keeps its attachments, and attachments added while editing are merged',
+    ],
+    fixes: [
+      '会话备份不会再用空数据覆盖云端：本地数据异常时拒绝上传，并说明哪些会话没有备份',
+      '远程任务在连接中断或结束事件缺失时显示「中断」，不再谎报成功',
+      '编辑较早的消息或重新生成较早的回复时，会先提示将删除多少条后续对话并要求确认',
+    ],
+    fixesEn: [
+      'Session backup no longer overwrites the cloud copy with empty data: a broken local session is refused and the affected conversations are listed',
+      'Remote tasks show "interrupted" when the connection drops or the finish event is missing, instead of claiming success',
+      'Editing or regenerating an earlier message warns how many later messages will be removed and asks for confirmation',
+    ],
+  },
+  {
     version: '1.3.8',
     date: '2026-11-24',
     title: '目标可见，过程可读',
