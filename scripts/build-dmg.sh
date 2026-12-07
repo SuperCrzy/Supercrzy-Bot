@@ -99,7 +99,9 @@ mkdir -p packages/desktop/.deploy-server
 # 必然触发 safe-delete 批量保护 → 脚本中途死掉。改成增量同步：
 # src / 清单 用 rsync 对齐，node_modules 交给 npm install 自行收敛（多留几个无用包无害，
 # 远比「删不动就卡住」安全）。
-rsync -aL --delete packages/server/src/ packages/desktop/.deploy-server/src/
+# 2026-12-07：测试文件不进产物。以前是全量 rsync，266 个 *.test.ts 跟着 src 一起进了
+# backend/packages/server，解包就能看到权限判定和 API 边界的用例。测试只在仓库里跑。
+rsync -aL --delete --exclude='*.test.ts' --exclude='*.test.mts' packages/server/src/ packages/desktop/.deploy-server/src/
 cp packages/server/package.json packages/server/tsconfig.json packages/desktop/.deploy-server/ 2>/dev/null || true
 
 # 从部署副本里删掉 devDependencies（2026-09-23 修，两个坑叠在一起）：
@@ -238,6 +240,13 @@ if [ -n "$bad_list" ]; then
   exit 1
 fi
 echo "  产物 node_modules: $(du -sh node_modules | cut -f1)"
+
+# 出厂门禁 1.6：测试文件不进产物（解包可见的实现细节，没必要暴露）
+test_files=$(find src -name '*.test.ts' -o -name '*.test.mts' 2>/dev/null | wc -l | tr -d ' ')
+if [ "$test_files" != "0" ]; then
+  echo "✘ 拒绝打包：产物 src 含 $test_files 个测试文件（应由 rsync --exclude 挡掉）" >&2
+  exit 1
+fi
 
 # 出厂门禁 2：装机前把「后端起不来」的两种死法直接判死（白屏是最难查的用户侧故障）
 for f in node_modules/tsx/dist/cli.mjs node_modules/better-sqlite3/build/Release/better_sqlite3.node; do

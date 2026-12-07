@@ -64,6 +64,14 @@ jobs:
           Remove-Item -Recurse -Force $dst -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path "$dst/src" | Out-Null
           Copy-Item -Recurse -Force "packages/server/src/*" "$dst/src/"
+          # Test files must not ship: unpacking the installer would expose the
+          # permission and API boundary cases they encode. Copy-Item has no exclude,
+          # and robocopy's exit codes fight the Actions step result, so copy then prune.
+          $tests = Get-ChildItem -Path "$dst/src" -Recurse -Include "*.test.ts","*.test.mts" -File
+          if ($tests) {
+            $tests | Remove-Item -Force
+            Write-Host "pruned $($tests.Count) test file(s) from the deploy copy"
+          }
           Copy-Item -Force "packages/server/package.json" "$dst/"
           if (Test-Path "packages/server/tsconfig.json") {
             Copy-Item -Force "packages/server/tsconfig.json" "$dst/"
@@ -142,6 +150,13 @@ jobs:
           }
           if ($bad) {
             Write-Error "Refusing to package: unexpected content in node_modules -> $($bad -join ', ')"
+            exit 1
+          }
+          # Test files must never reach the installer: they spell out permission and
+          # API boundary cases. The staging step prunes them; this asserts it worked.
+          $tests = Get-ChildItem -Path "src" -Recurse -Include "*.test.ts","*.test.mts" -File -ErrorAction SilentlyContinue
+          if ($tests) {
+            Write-Error "Refusing to package: $($tests.Count) test file(s) still under src"
             exit 1
           }
           Write-Host "Package hygiene OK"
