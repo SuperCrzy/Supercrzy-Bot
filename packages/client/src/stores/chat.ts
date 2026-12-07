@@ -334,6 +334,7 @@ export const useChatStore = defineStore('chat', () => {
               content: normalizeContent(m.content),
               flow,
               responseItems: parseResponseTextItems(m.attachments),
+              inlineUserTextIds: parseInlineUserTextIds(m.attachments),
               // 2026-08-26：从 attachments 还原 deliverySummary，AI 回复底部"本会话产物"刷新后不丢
               deliverySummary,
               // 2026-09-29：空回复（被中断/失败且无任何产出）刷新后只剩空白气泡 ⇒ 补回"中断"横幅
@@ -637,10 +638,18 @@ export const useChatStore = defineStore('chat', () => {
       || (Array.isArray(ds.changedFiles) && ds.changedFiles.length > 0)
       || !!ds.summary
     )
-    if (!flow.length && !message.stopReason && !hasDelivery && !message.isAborted && !message.responseItems?.length) return base
-    const extra = { ...(hasDelivery ? { deliverySummary: ds } : {}), ...(message.stopReason ? { stopReason: message.stopReason } : {}), ...(message.isAborted ? { isAborted: true } : {}), ...(message.responseItems?.length ? { responseItems: message.responseItems } : {}) }
+    if (!flow.length && !message.stopReason && !hasDelivery && !message.isAborted && !message.responseItems?.length && !message.inlineUserTextIds?.length) return base
+    const extra = { ...(message.inlineUserTextIds?.length ? { inlineUserTextIds: message.inlineUserTextIds } : {}), ...(hasDelivery ? { deliverySummary: ds } : {}), ...(message.stopReason ? { stopReason: message.stopReason } : {}), ...(message.isAborted ? { isAborted: true } : {}), ...(message.responseItems?.length ? { responseItems: message.responseItems } : {}) }
     if (base) return { attachments: base, flow: trimmed, ...extra }
     return { flow: trimmed, ...extra }
+  }
+
+  function parseInlineUserTextIds(attachments: any): string[] | undefined {
+    try {
+      const parsed = typeof attachments === 'string' ? JSON.parse(attachments) : attachments
+      if (!Array.isArray(parsed?.inlineUserTextIds)) return undefined
+      return [...new Set(parsed.inlineUserTextIds.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200))].slice(0, 5) as string[]
+    } catch { return undefined }
   }
 
   function parseAbortedFromAttachments(attachments: any): boolean {

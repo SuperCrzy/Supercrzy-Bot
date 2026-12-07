@@ -11,6 +11,7 @@
 -->
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import { computed } from 'vue'
 import { useAiBrowser } from '@/composables/useAiBrowser'
 
 // Internal status values stay as-is (the dot logic compares them); only display is translated.
@@ -53,6 +54,7 @@ const {
   sessionId: () => props.sessionId,
   active: () => props.active,
 })
+const waitingFrame = computed(() => browserStatus.value === '实时' && !!browserUrl.value && !browserNative.value && !(browserDomMode.value ? browserDom.value : browserScreenshotBase64.value))
 </script>
 
 <template>
@@ -60,8 +62,8 @@ const {
        而不是原来"面板加宽到 92%"。桌面端 maximized 的语义保持不变。 -->
   <div v-show="active" class="tab-content browser-tab" :class="{ fullscreen: maximized }" :aria-busy="browserLoading">
     <div class="browser-live">
-      <span class="browser-live-dot" :class="{ active: browserStatus === '实时' || browserStatus === '原生视图 · 人机共用', busy: browserStatus === '导航中' || browserStatus === '刷新中' || browserStatus === '操作中', error: browserStatus === '失败' || browserStatus === '断开' || browserStatus === '动作失败' }" />
-      <span class="browser-live-text">{{ statusText(browserStatus) }}</span>
+      <span class="browser-live-dot" :class="{ active: !waitingFrame && (browserStatus === '实时' || browserStatus === '原生视图 · 人机共用'), busy: waitingFrame || browserStatus === '导航中' || browserStatus === '刷新中' || browserStatus === '操作中', error: browserStatus === '失败' || browserStatus === '断开' || browserStatus === '动作失败' }" />
+      <span class="browser-live-text">{{ waitingFrame ? t('aiBrowser.waitingFrame') : statusText(browserStatus) }}</span>
     </div>
     <div class="browser-url-row">
       <input
@@ -106,7 +108,7 @@ const {
              这里用 HTML 重画一份简版页面 —— 不占额外屏幕、不受前后台影响、点/填都按元素序号走。 -->
         <div v-else-if="browserDomMode" class="browser-dom">
           <div v-if="!browserDom" class="browser-placeholder" :class="{ loading: browserLoading }">
-            {{ browserLoading ? t(browserStatus === '导航中' || browserStatus === '刷新中' ? 'aiBrowser.navigatingHint' : 'aiBrowser.workingHint') : t('aiBrowser.ready') }}
+            {{ browserLoading ? t(browserStatus === '导航中' || browserStatus === '刷新中' ? 'aiBrowser.navigatingHint' : 'aiBrowser.workingHint') : t(waitingFrame ? 'aiBrowser.waitingFrame' : 'aiBrowser.ready') }}
           </div>
           <template v-else>
             <div class="bd-page">
@@ -153,7 +155,7 @@ const {
             <div class="browser-hit-hint" v-if="browserScreenshotBase64">{{ t('aiBrowser.hitHint') }}</div>
           </div>
           <span v-else class="browser-placeholder" :class="{ loading: browserLoading }">
-            {{ browserLoading ? t(browserStatus === '导航中' || browserStatus === '刷新中' ? 'aiBrowser.navigatingHint' : 'aiBrowser.workingHint') : t('aiBrowser.ready') }}
+            {{ browserLoading ? t(browserStatus === '导航中' || browserStatus === '刷新中' ? 'aiBrowser.navigatingHint' : 'aiBrowser.workingHint') : t(waitingFrame ? 'aiBrowser.waitingFrame' : 'aiBrowser.ready') }}
           </span>
         </template>
         <p class="browser-fail" v-if="browserFailHint">{{ browserFailHint }}</p>

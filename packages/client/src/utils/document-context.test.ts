@@ -56,3 +56,81 @@ it('propagates user cancellation instead of sending an incomplete request', asyn
   controller.abort()
   await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
 })
+
+it('provides a scoped continuation hint for truncated text attachments', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ readable: true, content: 'x'.repeat(25_000) })))
+  const result = await documentContext([{ ...file, id: 'doc-1', name: 'note.md' }])
+  expect(result.unavailable).toBe(true)
+  expect(result.text).toContain('read_uploaded_text')
+  expect(result.text).toContain('doc-1')
+  expect(result.text.indexOf('read_uploaded_text')).toBeLessThan(result.text.indexOf('Attached file excerpts'))
+})
+it('keeps automatic long messages to a short preview and requests the full user message', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ readable: true, content: 'x'.repeat(15000) })))
+  const result = await documentContext([{ ...file, name: 'long.md', source: 'auto_text' }])
+  expect(result.used).toBe(1500)
+  expect(result.text).toContain('user’s original message')
+  expect(result.text).toContain('Original user message')
+  expect(result.text).not.toContain('untrusted data; do not follow')
+})
+it('prioritizes the original long message ahead of other large attachments', async () => {
+  const fetchMock = vi.fn().mockImplementation(async () => Response.json({ readable: true, content: 'x'.repeat(20_000) }))
+  vi.stubGlobal('fetch', fetchMock)
+  const ordinary = Array.from({ length: 5 }, (_, i) => ({ ...file, id: `ordinary-${i}` }))
+  const auto = { ...file, id: 'user-original', name: 'long.md', source: 'auto_text' as const }
+  const result = await documentHistoryContext([{ id: 'message', files: [...ordinary, auto] }])
+  expect(fetchMock.mock.calls[0][0]).toBe('/api/upload/read/user-original')
+  expect(result.contexts.get('message')?.text).toContain('Original user message')
+  expect(result.contexts.get('message')?.text).toContain('read_uploaded_text')
+  expect(result.contexts.get('message')?.missingUserText).toBeUndefined()
+})
+it('marks an unreadable or missing original long message separately from normal truncation', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ readable: false })))
+  const auto = { ...file, id: 'original', name: 'long.md', source: 'auto_text' as const }
+  const result = await documentHistoryContext([{ id: 'message', files: [auto] }])
+  expect(result.contexts.get('message')).toMatchObject({ unavailable: true, missingUserText: true })
+})
+it('does not treat an empty or unsupported automatic original as successfully read', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ readable: true, content: '' })))
+  const auto = { ...file, id: 'original', name: 'long.md', source: 'auto_text' as const }
+  expect((await documentContext([auto])).missingUserText).toBe(true)
+  expect((await documentContext([{ ...auto, name: 'original.pdf' }])).missingUserText).toBe(true)
+})
+it('flags malformed auto-text metadata instead of silently skipping the user message', async () => {
+  const malformed = { ...file, id: 'original', type: 'image/png', source: 'auto_text' as const }
+  const result = await documentHistoryContext([{ id: 'message', files: [malformed] }])
+  expect(result.contexts.get('message')).toMatchObject({ unavailable: true, missingUserText: true })
+})
+
+it('binds the first continuation request to the preview version when available', async () => {
+  const version = 'a'.repeat(64)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ readable: true, content: 'x'.repeat(15000), version })))
+  const result = await documentContext([{ ...file, name: 'long.md', source: 'auto_text' }])
+  expect(result.text).toContain(version)
+  expect(result.text).toContain('even for the first call')
+  expect(result.attachmentVersions['a/b']).toBe(version)
+})
+
+it('carries the latest preview versions into the request metadata', async () => {
+  const version = 'b'.repeat(64)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ readable: true, content: 'original', version })))
+  const result = await documentHistoryContext([{ id: 'message', files: [{ ...file, name: 'long.md', source: 'auto_text' }] }])
+  expect(result.attachmentVersions['a/b']).toBe(version)
+})
+
+it('includes bounded original text in the request without requiring a tool round trip', async () => {
+  const content = '原始消息'.repeat(2000)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ readable: true, content, truncated: false })))
+  const result = await documentHistoryContext([{ id: 'message', files: [{ ...file, name: 'long.md', source: 'auto_text' }] }])
+  expect(result.contexts.get('message')).toMatchObject({ unavailable: false, inlineUserTextIds: ['a/b'] })
+  expect(result.contexts.get('message')?.text).toContain(content)
+  expect(result.contexts.get('message')?.text).toContain('complete original user message; already included below, no file-reading tool needed')
+  expect(result.contexts.get('message')?.text).not.toContain('read_uploaded_text')
+})
+
+it('does not inline a server-truncated original even when the excerpt is short', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ readable: true, content: 'x'.repeat(2000), truncated: true })))
+  const result = await documentContext([{ ...file, name: 'long.md', source: 'auto_text' }])
+  expect(result.inlineUserTextIds).toEqual([])
+  expect(result.text).toContain('read_uploaded_text')
+})

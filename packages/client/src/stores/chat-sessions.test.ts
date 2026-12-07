@@ -222,6 +222,20 @@ describe('chat session loading', () => {
     expect(chat.messages.get('a')?.[0].responseItems).toEqual(responseItems)
   })
 
+  it('persists request inclusion metadata even without tool flow', async () => {
+    let saved: any
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST') { saved = JSON.parse(String(init.body)); return Response.json({}) }
+      if (String(input) === '/api/sessions/a') return Response.json({ messages: [{ ...saved, created_at: '2026-01-01', attachments: JSON.stringify(saved.attachments) }] })
+      return Response.json({})
+    }))
+    const chat = useChatStore()
+    chat.messages.set('a', [{ id: 'm', role: 'assistant', content: '结果', createdAt: '2026-01-01', inlineUserTextIds: ['original'] }])
+    await chat.persistLastMessage('a')
+    await chat.loadMessages('a')
+    expect(chat.messages.get('a')?.[0].inlineUserTextIds).toEqual(['original'])
+  })
+
   it('keeps legacy tool flow, attachments and separate response items together after reload', async () => {
     let saved: any
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -233,7 +247,7 @@ describe('chat session loading', () => {
     const attachments = [{ id: 'file-1', name: 'report.txt', type: 'text/plain', size: 10, url: '/report.txt' }]
     const flow: any[] = [
       { id: 'text-1', kind: 'text', text: '先检查。' },
-      { id: 'tool-1', kind: 'tool', tool: { id: 'call-1', name: 'file_read', status: 'success', result: '已读取' } },
+      { id: 'tool-1', kind: 'tool', tool: { id: 'call-1', name: 'read_uploaded_text', status: 'done', result: 'segment', attachmentRead: { id: 'file-1', version: 'a'.repeat(64), start: 0, end: 8, total: 10 } } },
       { id: 'text-2', kind: 'text', text: '最终结果。' },
     ]
     const responseItems = [

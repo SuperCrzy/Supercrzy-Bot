@@ -292,3 +292,25 @@ describe('extractToolTarget 流式兜底（文件名实时显示）', () => {
     expect(extractToolTarget('web_fetch', '{"url":"https://x')).toBe('')
   })
 })
+
+it('shows the safe attachment result and failure without changing other tool results', () => {
+  const msg = emptyMsg()
+  applyToolArgsChunk(msg, { toolCallId: 'attachment', name: 'read_uploaded_text', chunk: '{}' })
+  applyToolResult(msg, { tool_call_id: 'attachment', status: 'error', content: '{"error":"attachment_changed"}', displayContent: '附件已变化' })
+  expect(nodeOf(msg).tool).toMatchObject({ status: 'error', result: '附件已变化' })
+  const other = emptyMsg()
+  applyToolArgsChunk(other, { toolCallId: 'other', name: 'file_read', chunk: '{}' })
+  applyToolResult(other, { tool_call_id: 'other', content: 'actual result', displayContent: 'ignored' })
+  expect(nodeOf(other).tool.result).toBe('actual result')
+})
+
+it('accepts only validated attachment range metadata from successful reads', () => {
+  const msg = emptyMsg(), version = 'a'.repeat(64)
+  applyToolArgsChunk(msg, { toolCallId: 'one', name: 'read_uploaded_text', chunk: '{}' })
+  applyToolResult(msg, { tool_call_id: 'one', content: '', attachmentRead: { id: 'file', version, start: 3, end: 5, total: 8 } })
+  expect(nodeOf(msg).tool.attachmentRead).toEqual({ id: 'file', version, start: 3, end: 5, total: 8 })
+  const invalid = emptyMsg()
+  applyToolArgsChunk(invalid, { toolCallId: 'two', name: 'read_uploaded_text', chunk: '{}' })
+  applyToolResult(invalid, { tool_call_id: 'two', status: 'error', attachmentRead: { id: 'file', version, start: 0, end: 9, total: 8 } })
+  expect(nodeOf(invalid).tool.attachmentRead).toBeUndefined()
+})

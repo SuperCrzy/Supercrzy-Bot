@@ -40,6 +40,7 @@ describe('工具 → 阶段', () => {
 
   it('关键映射符合用户直觉', () => {
     expect(stageOfTool('file_read')).toBe('reading')
+    expect(stageOfTool('read_uploaded_text')).toBe('reading')
     expect(stageOfTool('web_search')).toBe('searching')
     expect(stageOfTool('web_fetch')).toBe('searching')
     expect(stageOfTool('file_write')).toBe('editing')

@@ -7,3 +7,8 @@ export function replayAttachments(original: unknown[], added: unknown[] = []): A
   if (!all.every(isQueueAttachment)) return undefined
   return [...new Map(all.map(file => [file.id, file])).values()]
 }
+
+/** Converted user text requires the agent's continuation tool. */
+export function canSendAttachments(files: Attachment[], agent: boolean, compare: boolean): boolean {
+  return !files.some(file => file.source === 'auto_text') || (agent && !compare)
+}

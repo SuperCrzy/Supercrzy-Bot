@@ -23,6 +23,7 @@ const EXACT_MAP: Record<string, ToolMeta> = {
   // ── 读取（Eye）──
   read: { icon: 'read', nameKey: 'chat.toolRead' },
   fileread: { icon: 'read', nameKey: 'chat.toolRead' },
+  readuploadedtext: { icon: 'read', nameKey: 'chat.toolReadAttachment' },
   fileexists: { icon: 'read', nameKey: 'chat.toolRead' },
   readlints: { icon: 'lint', nameKey: 'chat.toolLint' },
   // ── 写入/编辑（Pencil）──

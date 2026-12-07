@@ -140,7 +140,7 @@
         </div>
 
         <!-- 中央大输入框（欢迎页） -->
-        <div class="welcome-composer">
+        <div class="welcome-composer" @compositionstart.capture="longTextComposing = true" @compositionend.capture="longTextComposing = false">
           <div class="wc-row">
             <!-- ➕ 添加菜单 -->
             <div class="wc-plus-wrap">
@@ -203,6 +203,7 @@
             <span v-for="f in uploadedFiles" :key="f.id" class="wc-chip">
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
               {{ f.name }}
+              <button v-if="f.source === 'auto_text'" class="wc-chip-x" @click="undoLongText">{{ $t('chat.longTextUndo') }}</button>
             </span>
           </div>
 
@@ -363,6 +364,7 @@
               @continue-from-checkpoint="continueFromCheckpoint($event)"
             />
             <!-- 多模型对比：打字模式（流式中，live 列） / 完成模式（content 是 { results: [...] } JSON） -->
+            <AttachmentReadStatus v-if="msg.role === 'assistant'" :flow="msg.flow" :expected-ids="autoTextByResponse.get(msg.id)" :inline-ids="msg.inlineUserTextIds" />
             <CompareResult
               v-if="compareActiveId === msg.id && compareLive.length"
               :data="{ results: [], recommendation: '' }"
@@ -580,8 +582,8 @@
            高度重复且滞后一拍（两个不同步的"当前状态"同屏打架，观感臃肿）。
            执行状态统一由两处承载：消息流内 PSL（动作级）+ 顶栏 PlanCapsule（任务级）。
            aiStatus 的赋值链路保留未删（数据流零改动，后续若需恢复渲染有现成数据）。 -->
-      <div class="composer-card">
-        <EditMessageAttachments v-if="editingMessageId" :files="editOriginalFiles" @cancel="cancelMessageEdit" @remove="id => editOriginalFiles = editOriginalFiles.filter(file => file.id !== id)" />
+      <div class="composer-card" @compositionstart.capture="longTextComposing = true" @compositionend.capture="longTextComposing = false">
+        <EditMessageAttachments v-if="editingMessageId" :files="editOriginalFiles" @cancel="cancelMessageEdit" @edit-original="editLongOriginal" @remove="id => editOriginalFiles = editOriginalFiles.filter(file => file.id !== id)" />
         <!-- 文件预览列表（上传后但发送前） -->
         <div v-if="uploadedFiles.length > 0" class="file-preview-list">
           <div v-for="(file, idx) in uploadedFiles" :key="file.id || idx" class="file-preview-item">
@@ -594,7 +596,8 @@
             </div>
             <span class="file-preview-name">{{ file.name }}</span>
             <span class="file-preview-size">{{ formatFileSize(file.size) }}</span>
-            <button class="file-preview-remove" @click="removeFile(idx)">
+            <button v-if="file.source === 'auto_text'" class="file-preview-remove" @click="undoLongText" :title="$t('chat.longTextUndo')">{{ $t('chat.longTextUndo') }}</button>
+            <button v-else class="file-preview-remove" @click="removeFile(idx)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             </button>
           </div>
@@ -884,13 +887,18 @@ import { useInputHeight } from '@/composables/useInputHeight'
 import { useSessionDrafts } from '@/composables/useSessionDrafts'
 import { useSessionQueue, shouldAutoSendQueue, isQueueAttachment, selectQueueBatch, type PendingQueueItem } from '@/composables/useSessionQueue'
 import { documentHistoryContext } from '@/utils/document-context'
-import { replayAttachments } from '@/utils/replay-attachments'
+import { replayAttachments, canSendAttachments } from '@/utils/replay-attachments'
+import { composeLongTextMessage } from '@/utils/long-text-skills'
+import { editableLongText } from '@/utils/edit-long-text'
+import { expectedAutoTextByResponse } from '@/utils/attachment-read-coverage'
+import AttachmentReadStatus from '@/components/chat/AttachmentReadStatus.vue'
 import { isUnsuccessfulAgentEvent, nextAgentEventSequence } from '@/utils/agent-event-outcome'
-import { createChatText, actorMeta } from '@/utils/chat-text'
+import { createChatText, actorMeta, sessionTitleFromDraft } from '@/utils/chat-text'
 import { useQuote } from '@/composables/useQuote'
 import { useMessageWindow } from '@/composables/useMessageWindow'
 import { useCodeBlocks } from '@/composables/useCodeBlocks'
 import { useAttachments } from '@/composables/useAttachments'
+import { useLongTextDraft, isLongText } from '@/composables/useLongTextDraft'
 import { autoExtractDiagrams, flowDiagramSet } from '@/utils/svg-extract'
 import { useInputTrigger } from '@/composables/useInputTrigger'
 import { useArtifacts, type ArtifactItem } from '@/composables/useArtifacts'
@@ -1374,11 +1382,19 @@ async function changeQueued(id: string, edit: boolean) {
   if (edit && (inputText.value.trim() || uploadedFiles.value.length)) { nMessage.warning(t('chat.queueEditDraftFirst')); return }
   queueMutations.add(id)
   try {
+    const originals = edit ? (item.attachments || []).filter(file => file.source === 'auto_text') : []
+    if (originals.length > 1) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
+    let editableText = item.text
+    if (originals.length) {
+      try { editableText = await editableLongText(originals[0], item.text, t('chat.longTextPrompt')) }
+      catch { nMessage.warning(t('chat.editLongOriginalFailed')); return }
+      if (chatStore.currentSessionId !== sid || accountStore.accountId !== owner || inputText.value.trim() || uploadedFiles.value.length) return
+    }
     if (chatStore.messages.get(sid)?.some(m => m.id === id)) await chatStore.deleteStoredMessage(sid, id, true)
     if (edit) {
       if (chatStore.currentSessionId !== sid || accountStore.accountId !== owner || inputText.value.trim() || uploadedFiles.value.length) return
-      inputText.value = item.text
-      uploadedFiles.value = item.attachments ? [...item.attachments] : []
+      inputText.value = editableText
+      uploadedFiles.value = (item.attachments || []).filter(file => file.source !== 'auto_text')
       if (item.attachmentError) nMessage.warning(t('chat.queueAttachmentInvalid'))
       setTimeout(() => { inputRef.value?.focus?.() }, 0)
     }
@@ -1617,6 +1633,7 @@ function markAllThinkingDone(msg: ChatMessage) {
 
 const currentSession = computed(() => chatStore.currentSession)
 const messages = computed(() => chatStore.currentMessages)
+const autoTextByResponse = computed(() => expectedAutoTextByResponse(messages.value))
 
 // 🔴 2026-10-14（#13）：原先这里有一份手写名单 SENSITIVE_TOOLS_SET = 3 项，
 // 而服务端 I2 之后 = 7 项（由 ToolDef.requiresApproval 派生）。两份名单不一致
@@ -1662,7 +1679,7 @@ const noKeyBannerDismissed = ref(false)
 const showNoKeyBanner = computed(() => !appStore.hasApiKey && !noKeyBannerDismissed.value)
 
 // ---- 文件上传处理（抽到 composables/useAttachments；uploadedFiles 本体仍留组件内，发送管线要读它）----
-const { uploadingCurrent, handleFileSelect, removeFile, openAttachment } = useAttachments({
+const { uploadingCurrent, uploadFiles, handleFileSelect, removeFile, openAttachment } = useAttachments({
   uploadedFiles,
   addAttachments: addDraftAttachments,
   updateAttachment: updateDraftAttachment,
@@ -1671,6 +1688,13 @@ const { uploadingCurrent, handleFileSelect, removeFile, openAttachment } = useAt
   fileInputRef,
   t: (k: string, params?: Record<string, unknown>) => (params ? t(k, params) : t(k)),
   onError: (msg: string) => nMessage.error(msg),
+})
+
+const editConversionAllowed = ref(false)
+const { composing: longTextComposing, convert: convertLongText, undo: undoLongText, finish: finishLongText, originalFor: longTextOriginalFor, waitingForConversion: longTextWaiting } = useLongTextDraft({
+  text: inputText, files: uploadedFiles, session: () => chatStore.currentSessionId, account: () => accountStore.accountId,
+  enabled: () => agentMode.value && !compareMode.value && (!editingMessageId.value || editConversionAllowed.value) && !sendPreparing.value,
+  upload: uploadFiles, onError: () => nMessage.warning(t('chat.longTextPreserved')),
 })
 
 // ---- 图卡片 / 代码块 ----
@@ -1818,6 +1842,20 @@ function startEditMessage(msg: ChatMessage) {
   inputRef.value?.focus()
 }
 function cancelMessageEdit() { editingMessageId.value = null; editOriginalFiles.value = []; inputText.value = '' }
+async function editLongOriginal(id: string) {
+  const file = editOriginalFiles.value.find(item => item.id === id && item.source === 'auto_text')
+  const messageId = editingMessageId.value, sessionId = chatStore.currentSessionId, owner = accountStore.accountId, before = inputText.value
+  if (!file || !messageId) return
+  try {
+    const text = await editableLongText(file, before, t('chat.longTextPrompt'))
+    if (editingMessageId.value !== messageId || chatStore.currentSessionId !== sessionId || accountStore.accountId !== owner || inputText.value !== before || !editOriginalFiles.value.some(item => item.id === id)) return
+    editOriginalFiles.value = editOriginalFiles.value.filter(item => item.id !== id)
+    inputText.value = text
+    nMessage.info(t('chat.editLongOriginalReady'))
+    inputRef.value?.focus()
+  } catch { nMessage.warning(t('chat.editLongOriginalFailed')) }
+}
+
 
 /** 重发：原消息内容直接重发（复用 doSend 链路） */
 function resendMessage(msg: ChatMessage) {
@@ -1861,16 +1899,23 @@ async function submitEdit() {
   if (!id) return
   const session = chatStore.currentSession
   if (!session) return
-  const text = inputText.value.trim()
-  if (!text) return
   const original = chatStore.currentMessages.find(message => message.id === id)
   if (!original) return
-  const files = replayAttachments(editOriginalFiles.value, uploadedFiles.value)
-  if (!files) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
   const laterCount = chatStore.currentMessages.length - chatStore.currentMessages.indexOf(original) - 1
   if (laterCount > 1 && !window.confirm(t('chat.replaceLaterMessages', { n: laterCount }))) return
   const tail = chatStore.currentMessages.at(-1)
   if (!tail) return
+  const owner = accountStore.accountId
+  if (isLongText(inputText.value) && agentMode.value && !compareMode.value && !editOriginalFiles.value.some(file => file.source === 'auto_text') && !uploadedFiles.value.some(file => file.source === 'auto_text')) {
+    editConversionAllowed.value = true
+    let converted = false
+    try { converted = await convertLongText({ force: true }) } finally { editConversionAllowed.value = false }
+    if (!converted || editingMessageId.value !== id || chatStore.currentSessionId !== session.id || accountStore.accountId !== owner) return
+  }
+  const text = inputText.value.trim()
+  const files = replayAttachments(editOriginalFiles.value, uploadedFiles.value)
+  if (!files) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
+  if (!text && !files.length) return
   await doSend(text, files, { fromId: id, expectedTailId: tail.id, onCommitted: () => { editingMessageId.value = null; editOriginalFiles.value = [] } })
 }
 
@@ -1955,8 +2000,8 @@ const { onBgTaskDone } = useBgTaskResume({
   currentSessionId: () => chatStore.currentSessionId,
   send: async (assistantMsg, _msgs, bgResume, sid) => {
     const owner = accountStore.accountId
-    const { apiMessages, skillIntentText } = await prepareApiHistory(sid, assistantMsg.id, owner, runControllers.get(sid)?.signal)
-    await sendAgentMessage(assistantMsg, apiMessages, undefined, sid, undefined, bgResume, skillIntentText)
+    const { apiMessages, skillIntentText, attachmentVersions, inlineUserTextIds } = await prepareApiHistory(sid, assistantMsg.id, owner, runControllers.get(sid)?.signal)
+    await sendAgentMessage(assistantMsg, apiMessages, undefined, sid, undefined, bgResume, skillIntentText, attachmentVersions, inlineUserTextIds)
   },
   addMessage: (sid, msg) => chatStore.addMessage(sid, msg),
   persistMessage: (sid, id) => chatStore.persistMessageById(sid, id),
@@ -2199,9 +2244,10 @@ async function prepareApiHistory(sessionId: string, assistantId: string, owner: 
   if (signal?.aborted || accountStore.accountId !== owner) throw new DOMException('Aborted', 'AbortError')
   setDocumentWarning(owner, sessionId, docs.unavailable)
   const lastUser = [...history].reverse().find(m => m.role === 'user')
+  if (lastUser && docs.contexts.get(lastUser.id)?.missingUserText) throw new Error(t('chat.longTextReadFailed'))
   const skillIntentText = lastUser ? textOf(lastUser.content) : ''
   const apiMessages = history.map(m => { const message = buildAPIMessage(m), context = docs.contexts.get(m.id); return context ? { ...message, content: message.content + context.text + (context.unavailable ? `\n[${t('chat.docsContentUnavailable')}]` : '') } : message })
-  return { apiMessages, skillIntentText }
+  return { apiMessages, skillIntentText, attachmentVersions: docs.attachmentVersions, inlineUserTextIds: lastUser ? docs.contexts.get(lastUser.id)?.inlineUserTextIds : undefined }
 }
 
 /** 未配置 API Key 时拦截发送：跳转模型页 + 轻提示（发送按钮 title 也提示"先配置模型"） */
@@ -2244,6 +2290,12 @@ async function handleSend() {
     await submitEdit()
     return
   }
+  if (isLongText(inputText.value) && agentMode.value && !compareMode.value) {
+    if (longTextWaiting()) { nMessage.warning(t('chat.longTextConvertingElsewhere')); return }
+    const owner = accountStore.accountId, session = chatStore.currentSessionId
+    await convertLongText()
+    if (owner !== accountStore.accountId || session !== chatStore.currentSessionId) return
+  }
   const text = inputText.value.trim()
   const files = [...uploadedFiles.value]
 
@@ -2260,11 +2312,19 @@ async function handleSend() {
 
   // AI 正在回复 → 内容进入待发送队列（回复完成后自动发布）
   if (chatStore.isLoading) {
-    if (!chatStore.currentSessionId) { nMessage.warning(t('chat.queueChooseSession')); return }
+    const sid = chatStore.currentSessionId, owner = accountStore.accountId
+    if (!sid) { nMessage.warning(t('chat.queueChooseSession')); return }
     if (files.length && (compareMode.value || !agentMode.value)) { nMessage.warning(t('chat.queueAttachmentsAgentOnly')); return }
     if (files.some(file => !isQueueAttachment(file))) { nMessage.warning(t('chat.queueAttachmentInvalid')); return }
-    pendingQueue.value.push({ id: crypto.randomUUID(), text: quoteRef.value ? injectQuote(text) : text, ...(files.length ? { attachments: files } : {}) })
-    if (!pendingQueue.isDurable()) nMessage.warning(t('chat.queueOnlyInMemory'))
+    const original = longTextOriginalFor(files)
+    const queuedText = files.some(file => file.source === 'auto_text') ? composeLongTextMessage(text, original, t('chat.longTextPrompt')) : text
+    const id = crypto.randomUUID()
+    pendingQueue.value.push({ id, text: quoteRef.value ? injectQuote(queuedText) : queuedText, ...(files.length ? { attachments: files } : {}) })
+    if (!pendingQueue.isDurable()) {
+      nMessage.warning(t('chat.queueOnlyInMemory'))
+      if (files.some(file => file.source === 'auto_text')) { pendingQueue.removeForSession(sid, owner, [id]); return }
+    }
+    finishLongText(sid, owner, files)
     inputText.value = ''
     uploadedFiles.value = []
     clearQuote()
@@ -2278,6 +2338,9 @@ let sendInProgress = false
 /** 真正发起一次发送（单条用户消息） */
 async function doSend(text: string, files: Attachment[], branch?: { fromId: string; expectedTailId: string; onCommitted?: () => void }) {
   if (branchChanging || chatStore.isLoading) return
+  const useAgent = agentMode.value, useCompare = compareMode.value, selectedModels = [...compareModels.value]
+  if (!canSendAttachments(files, useAgent, useCompare)) { nMessage.warning(t('chat.longTextAgentOnly')); return }
+  const originalLongText = longTextOriginalFor(files)
   if (sendInProgress) { nMessage.warning(t('chat.otherSessionBusy')); return }
   sendInProgress = true
   const owner = accountStore.accountId
@@ -2295,6 +2358,7 @@ async function doSend(text: string, files: Attachment[], branch?: { fromId: stri
 
   // 欢迎页显式选择的技能 → 注入消息开头（AI 优先使用这些技能）
   let content = text || t('chat.filePlaceholder')
+  if (files.some(file => file.source === 'auto_text')) content = composeLongTextMessage(text, originalLongText, t('chat.longTextPrompt'))
   if (welcomeSkills.value.length > 0) {
     const skillNames = welcomeSkills.value.map((s) => s.name).join(', ')
     content = `${t('chat.explicitSkills', { names: skillNames })}\n\n${content}`
@@ -2323,9 +2387,10 @@ async function doSend(text: string, files: Attachment[], branch?: { fromId: stri
   const userMessageSaved = !!chatStore.messages.get(session.id)?.some(m => m.id === userMsg.id) && !chatStore.unsavedMessages.get(session.id)?.includes(userMsg.id)
   if (!userMessageSaved) { nMessage.warning(t('chat.messageNotRun'), { duration: 10000 }); return }
   consumeDraft(startedFromWelcome ? null : session.id, text, files)
+  finishLongText(startedFromWelcome ? null : session.id, owner, files)
   // 自动命名：新会话（标题仍是默认值）用首条消息摘要做标题，侧边栏可读
   if (isDefaultTitle(session.title)) {
-    const title = (text || t('chat.filePlaceholder')).replace(/\s+/g, ' ').trim().slice(0, 24)
+    const title = sessionTitleFromDraft(text, originalLongText, t('chat.filePlaceholder'))
     if (title) chatStore.setSessionTitle(session.id, title)
   }
   // 发送完成：清空欢迎页显式技能
@@ -2356,14 +2421,14 @@ async function doSend(text: string, files: Attachment[], branch?: { fromId: stri
   let turnCompleted = false
   try {
     // 滑动窗口：只发最近 40 条历史（解决长会话 prompt 膨胀越聊越慢；后端 compressContext 超限兜底）
-    const { apiMessages, skillIntentText } = await prepareApiHistory(session.id, assistantMsg.id, owner, sendController.signal)
+    const { apiMessages, skillIntentText, attachmentVersions, inlineUserTextIds } = await prepareApiHistory(session.id, assistantMsg.id, owner, sendController.signal)
 
-    if (compareMode.value) {
-      turnCompleted = await sendCompare(assistantMsg, apiMessages, session?.id)
-    } else if (agentMode.value) {
+    if (useCompare) {
+      turnCompleted = await sendCompare(assistantMsg, apiMessages, session?.id, selectedModels)
+    } else if (useAgent) {
       // 视觉多模态：图片附件 → 传给后端注入 vision 模型（2026-08-23）
       const imgList = files.filter((f) => f.type.startsWith('image/')).map((f) => ({ name: f.name, url: f.url }))
-      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, imgList, undefined, skillIntentText)
+      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, imgList, undefined, skillIntentText, attachmentVersions, inlineUserTextIds)
     } else {
       await sendSimpleStream(assistantMsg, apiMessages, session.id)
       turnCompleted = true
@@ -2452,12 +2517,12 @@ async function sendQueued(queued: PendingQueueItem[]) {
   let turnCompleted = false
   try {
     // 滑动窗口：只发最近 40 条历史（解决长会话 prompt 膨胀越聊越慢；后端 compressContext 超限兜底）
-    const { apiMessages, skillIntentText } = await prepareApiHistory(session.id, assistantMsg.id, owner, controller.signal)
+    const { apiMessages, skillIntentText, attachmentVersions, inlineUserTextIds } = await prepareApiHistory(session.id, assistantMsg.id, owner, controller.signal)
     if (useCompare) {
       turnCompleted = await sendCompare(assistantMsg, apiMessages, session.id, selectedModels)
     } else if (useAgent) {
       const images = items.flatMap(item => (item.attachments || []).filter(file => file.type.startsWith('image/')).map(file => ({ name: file.name, url: file.url })))
-      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, images, undefined, skillIntentText)
+      turnCompleted = await sendAgentMessage(assistantMsg, apiMessages, undefined, session?.id, images, undefined, skillIntentText, attachmentVersions, inlineUserTextIds)
     } else {
       await sendSimpleStream(assistantMsg, apiMessages, session.id)
       turnCompleted = true
@@ -2539,7 +2604,7 @@ async function sendCompare(assistantMsg: ChatMessage, apiMessages: Array<{ role:
 /**
  * Agent 模式 — 使用 /api/chat/agent，处理 named SSE 事件
  */
-async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ role: string; content: string }>, resumeCheckpoint?: string, sessionId?: string, images?: Array<{ name?: string; url?: string }>, bgResume?: { taskId: string; title?: string; exitCode?: number | null; tail?: string }, skillIntentText?: string) {
+async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ role: string; content: string }>, resumeCheckpoint?: string, sessionId?: string, images?: Array<{ name?: string; url?: string }>, bgResume?: { taskId: string; title?: string; exitCode?: number | null; tail?: string }, skillIntentText?: string, attachmentVersions?: Record<string, string>, inlineUserTextIds?: string[]) {
   // 关键：用 store 里的响应式对象作为流式更新目标。
   // assistantMsg 是原始对象，直接改它的 flow/text 不会触发 Vue 渲染
   // （Vue3 reactive 只追踪 proxy），导致所有更新合并到一次渲染 → 一次性出结果。
@@ -2567,7 +2632,7 @@ async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ 
     const res = await fetch('/api/chat/agent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: apiMessages, model: appStore.currentModel, resumeCheckpoint, sessionId, language: locale.value, images: images && images.length > 0 ? images : undefined, bgResume, skillIntentText, goalProposalAvailable: goalsEnabled && !isMobile.value }),
+      body: JSON.stringify({ messages: apiMessages, model: appStore.currentModel, resumeCheckpoint, sessionId, language: locale.value, images: images && images.length > 0 ? images : undefined, bgResume, skillIntentText, attachmentVersions, goalProposalAvailable: goalsEnabled && !isMobile.value }),
       signal: runSignal,
     })
     if (!res.ok) {
@@ -2581,6 +2646,7 @@ async function sendAgentMessage(assistantMsg: ChatMessage, apiMessages: Array<{ 
       }
       throw new Error(`HTTP ${res.status}: ${await res.text()}`)
     }
+    if (inlineUserTextIds?.length) reactiveMsg.inlineUserTextIds = inlineUserTextIds
     const reader = res.body?.getReader()
     if (!reader) throw new Error('No response body')
 

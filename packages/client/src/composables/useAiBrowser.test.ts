@@ -66,6 +66,46 @@ describe('AI browser manual actions', () => {
     expect(fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/refresh'))).toBe(false)
   })
 
+  it('clears the previous page when a new URL has no image or DOM', async () => {
+    const responses = [
+      { url: 'https://first.test/', screenshot: 'old-image', dom: { text: 'old page', elements: [{ i: 1, tag: 'input', text: 'old' }] } },
+      { url: 'https://second.test/' },
+    ]
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('/navigate') ? responses.shift() || {} : {})))
+    const browser = mountBrowser()
+    browser.browserUrlInput.value = 'https://first.test/'
+    await browser.goToUrl()
+    expect(browser.browserScreenshotBase64.value).toBe('old-image')
+    expect(browser.browserDom.value?.text).toBe('old page')
+    browser.browserUrlInput.value = 'https://second.test/'
+    await browser.goToUrl()
+    expect(browser.browserUrl.value).toBe('https://second.test/')
+    expect(browser.browserScreenshotBase64.value).toBe('')
+    expect(browser.browserDom.value).toBeNull()
+  })
+
+  it('uses the requested URL to invalidate the old image when navigation omits its URL', async () => {
+    const responses = [{ url: 'https://first.test/', screenshot: 'old-image' }, {}]
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('/navigate') ? responses.shift() || {} : {})))
+    const browser = mountBrowser()
+    browser.browserUrlInput.value = 'https://first.test/'
+    await browser.goToUrl()
+    browser.browserUrlInput.value = 'https://second.test/'
+    await browser.goToUrl()
+    expect(browser.browserUrl.value).toBe('https://second.test/')
+    expect(browser.browserScreenshotBase64.value).toBe('')
+  })
+
+  it('retains a screenshot on a same-page update without a replacement image', async () => {
+    const responses = [{ url: 'https://first.test/', screenshot: 'current-image' }, { url: 'https://first.test/' }]
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('/navigate') ? responses.shift() || {} : {})))
+    const browser = mountBrowser()
+    browser.browserUrlInput.value = 'https://first.test/'
+    await browser.goToUrl()
+    await browser.goToUrl()
+    expect(browser.browserScreenshotBase64.value).toBe('current-image')
+  })
+
   it('limits polling when the server returns empty responses immediately', async () => {
     vi.useFakeTimers()
     const fetchMock = vi.fn(async (url: string) => new Response(JSON.stringify(url.includes('/latest') ? { ts: 0 } : {})))

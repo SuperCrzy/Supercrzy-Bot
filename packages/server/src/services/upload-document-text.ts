@@ -1,11 +1,12 @@
 import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { extname } from 'node:path'
 
 const MAX_INPUT_BYTES = 5 * 1024 * 1024
 const MAX_TEXT_LENGTH = 50_000
 const TEXT_EXTENSIONS = new Set(['.txt', '.md', '.csv', '.tsv', '.json', '.jsonl', '.yaml', '.yml', '.xml', '.toml', '.ini', '.log', '.py', '.js', '.ts', '.tsx', '.jsx', '.html', '.css', '.sql', '.sh'])
 
-function decodeText(buffer: Buffer): string | undefined {
+export function decodeUploadText(buffer: Buffer): string | undefined {
   const bom = buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe ? 'utf-16le'
     : buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff ? 'utf-16be' : undefined
   for (const encoding of bom ? [bom] : ['utf-8', 'gb18030']) {
@@ -38,7 +39,7 @@ function boundedOfficeArchive(buffer: Buffer): boolean {
 }
 
 /** Extract a bounded preview. An empty or unsupported document is not reported as read. */
-export async function extractUploadText(path: string, name: string, mime: string): Promise<{ readable: boolean; content?: string; truncated?: boolean }> {
+export async function extractUploadText(path: string, name: string, mime: string): Promise<{ readable: boolean; content?: string; truncated?: boolean; version?: string }> {
   const ext = extname(name).toLowerCase()
   const kind = ext === '.pdf' ? 'pdf' : ext === '.docx' ? 'docx' : ext === '.xlsx' ? 'xlsx'
     : mime.startsWith('text/') || ['application/json', 'application/xml', 'application/yaml', 'application/javascript'].includes(mime) || ((!mime || mime === 'application/octet-stream') && TEXT_EXTENSIONS.has(ext)) ? 'text' : undefined
@@ -49,7 +50,7 @@ export async function extractUploadText(path: string, name: string, mime: string
   if ((kind === 'docx' || kind === 'xlsx') && !boundedOfficeArchive(buffer)) return { readable: false }
   let content = '', truncated = false
   if (kind === 'text') {
-    const decoded = decodeText(buffer)
+    const decoded = decodeUploadText(buffer)
     if (decoded === undefined) return { readable: false }
     content = decoded
   }
@@ -80,5 +81,5 @@ export async function extractUploadText(path: string, name: string, mime: string
     content = parts.join('\n')
   }
   if (!content.trim()) return { readable: false }
-  return { readable: true, content: content.slice(0, MAX_TEXT_LENGTH), truncated: truncated || content.length > MAX_TEXT_LENGTH }
+  return { readable: true, content: content.slice(0, MAX_TEXT_LENGTH), truncated: truncated || content.length > MAX_TEXT_LENGTH, ...(kind === 'text' ? { version: createHash('sha256').update(buffer).digest('hex') } : {}) }
 }

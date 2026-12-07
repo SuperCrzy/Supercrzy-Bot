@@ -17,6 +17,8 @@ import { config } from '../config'
 import { rankMemories, memoryRankedSearch, selectMemoryCandidates, applyCategoryQuota } from './memory-search'
 import { requestChat, chatCompletion, normalizeBaseUrl, buildApiError, modelTemperature } from './model-client'
 import { getDB } from '../services/database'
+import { parseAttachmentVersions } from './attachment-versions'
+import { describeAttachmentRead } from './attachment-read-display'
 import { toolDefinitions, executeToolCalls, type ToolCall, type ToolResultWithMeta, type ToolExecCtx, DEFERRED_TOOLS, classifySensitiveTool, setApprovalWorkspaceRoot, SENSITIVE_TOOLS } from './tools'
 import { createCapabilityManifest, addCapability, countBySourceKind, type CapabilityManifest } from './capability-manifest'
 import { resolveToolSearchHits } from '../tools/tool-search'
@@ -599,6 +601,7 @@ interface AgentCheckpoint {
   createdFiles: Array<{ name: string; path: string; mime: string; size?: number }>
   totalToolCalls: string[]
   timestamp: string
+  attachmentVersions?: Record<string, string>
 }
 
 // ---- P0: 动态 maxTurns 配置 ----
@@ -1472,6 +1475,7 @@ export async function runAgentLoop(
   let resumedTurn = 0  // 检查点恢复时的轮次
   let resumedFiles: AgentCheckpoint['createdFiles'] = []
   let resumedTools: string[] = []
+  let resumedAttachmentVersions: Record<string, string> | undefined
 
   if (resumeCheckpoint) {
     // 从检查点恢复
@@ -1480,6 +1484,7 @@ export async function runAgentLoop(
       const ckptData = await readFile(resumeCheckpoint, 'utf-8')
       const ckpt: AgentCheckpoint = JSON.parse(ckptData)
       if (!ckpt || !Array.isArray(ckpt.messages) || ckpt.messages.length === 0) throw new Error('检查点缺少任务消息')
+      if (ckpt.attachmentVersions !== undefined) resumedAttachmentVersions = parseAttachmentVersions(ckpt.attachmentVersions, true)
       const savedFiles = Array.isArray(ckpt.createdFiles)
         ? ckpt.createdFiles.filter(f => f && typeof f.name === 'string' && typeof f.path === 'string' && typeof f.mime === 'string')
         : []
@@ -1548,7 +1553,11 @@ export async function runAgentLoop(
   const goalProposalAvailable = (ctx.request.body as { goalProposalAvailable?: unknown } | undefined)?.goalProposalAvailable === true && !ctx.state?.goalExecution
   // The composer sends the original user text separately from attachment/OCR
   // excerpts. Only accept a matching prefix; data inside files must not choose skills.
-  const requestBody = ctx.request.body as { skillIntentText?: unknown; bgResume?: { taskId?: unknown } } | undefined
+  const requestBody = ctx.request.body as { skillIntentText?: unknown; bgResume?: { taskId?: unknown }; attachmentVersions?: unknown } | undefined
+  // The caller-provided versions can only restrict reads; session ownership is
+  // still enforced by the tool. Keep the map bounded and free of prototypes.
+  // Resume the exact preview boundary instead of trusting a newer client map.
+  const expectedAttachmentVersions = resumedAttachmentVersions ?? parseAttachmentVersions(requestBody?.attachmentVersions)
   const requestedSkillIntent = requestBody?.skillIntentText
   // Background resumption adds a synthetic final user turn. Match the intent
   // against the preceding real user turn instead of that tool-output summary.
@@ -2268,6 +2277,7 @@ export async function runAgentLoop(
             emitSSE(ctx, 'tool_output', { toolCallId, chunk })
           },
           sessionId: sessionId || undefined,
+          expectedAttachmentVersions,
           goalProposalAvailable,
           // AskQuestion：提问挂起等待答复 + 推送给前端展示（options 归一化防模型传对象数组 → 前端 [object Object]，2026-08-27）
           askQuestion: async (qid, question, options) => {
@@ -2380,14 +2390,16 @@ export async function runAgentLoop(
           // file_write currently returns a text error contract; unlike file_read,
           // its output is not arbitrary user file content.
           const failedWrite = toolName === 'file_write' && result.content.startsWith('❌')
+          const attachmentDisplay = toolName === 'read_uploaded_text' && !result.skipped && !result.dispatchError ? describeAttachmentRead(result.content, uiLanguage) : undefined
           emitSSE(ctx, 'tool_result', {
             name: toolName,
             content: result.content.slice(0, 500),
+            ...(attachmentDisplay ? { displayContent: attachmentDisplay.display, ...(attachmentDisplay.range ? { attachmentRead: attachmentDisplay.range } : {}) } : {}),
             tool_call_id: result.tool_call_id,
             runId: checkpointId, turnId: responseTurnId,
             ...(ctx.state?.goalExecution && toolName === 'file_read' && !result.skipped && !result.dispatchError ? { readbackHash: createHash('sha256').update(result.content, 'utf8').digest('hex') } : {}),
             ...(ctx.state?.goalExecution && ['web_search', 'web_fetch'].includes(toolName) ? { networkEvidence: !result.skipped && !result.dispatchError && isGoalNetworkEvidence(toolName, result.content), networkHash: createHash('sha256').update(result.content, 'utf8').digest('hex') } : {}),
-            ...(result.skipped ? { status: 'cancelled' } : (result.dispatchError || failedWrite) ? { status: 'error' } : {}),
+            ...(result.skipped ? { status: 'cancelled' } : (result.dispatchError || failedWrite || attachmentDisplay?.failed) ? { status: 'error' } : {}),
           })
           if (result.duration) {
             emitSSE(ctx, 'tool_duration', { name: toolName, duration: result.duration, tool_call_id: result.tool_call_id })
@@ -2525,6 +2537,7 @@ export async function runAgentLoop(
           messages: [...messages],
           createdFiles: checkpointFiles(),
           totalToolCalls: [...totalToolCalls],
+          attachmentVersions: expectedAttachmentVersions,
           timestamp: new Date().toISOString(),
         }
         const ckptPath = await saveCheckpoint(checkpoint)
@@ -2660,6 +2673,7 @@ export async function runAgentLoop(
       messages: [...messages],
       createdFiles: checkpointFiles(),
       totalToolCalls: [...totalToolCalls],
+      attachmentVersions: expectedAttachmentVersions,
       timestamp: new Date().toISOString(),
     }
     const ckptPath = await saveCheckpoint(finalCheckpoint)
@@ -2793,6 +2807,7 @@ export async function runAgentLoop(
           messages: [...messages],
           createdFiles: checkpointFiles(),
           totalToolCalls: [...totalToolCalls],
+          attachmentVersions: expectedAttachmentVersions,
           timestamp: new Date().toISOString(),
         }
         const p = await saveCheckpoint(closing)

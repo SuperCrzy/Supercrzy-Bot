@@ -16,6 +16,7 @@ interface ToolDescriptor {
 const TOOL_DESCRIPTORS: Record<string, ToolDescriptor> = {
   shell_exec: { actionKey: 'chat.sumCmd', objectFields: ['description', 'command'] },
   file_read: { actionKey: 'chat.sumRead', objectFields: ['file_path', 'filePath', 'path'] },
+  read_uploaded_text: { actionKey: 'chat.toolReadAttachment', objectFields: [] },
   file_write: { actionKey: 'chat.sumWrite', objectFields: ['file_path', 'filePath', 'path'] },
   file_exists: { actionKey: 'chat.sumCheck', objectFields: ['file_path', 'filePath', 'path'] },
   file_search: { actionKey: 'chat.sumSearchFile', objectFields: ['query', 'pattern'] },

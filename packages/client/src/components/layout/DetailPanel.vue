@@ -588,7 +588,7 @@ async function showDiff() {
   showDiffEditor.value = true
   diffLoadError.value = false
   try {
-    const [monaco, worker] = await Promise.all([import('monaco-editor'), import('monaco-editor/editor/editor.worker.js?worker'), nextTick()])
+    const [monaco, worker] = await Promise.all([import('monaco-editor/editor/editor.api'), import('monaco-editor/editor/editor.worker.js?worker'), nextTick()])
     if (request === diffRequest && diffEditorRef.value) {
       // The diff uses plain text only; Vite supplies the bundled editor worker.
       // Without this Monaco guesses an unserved source path in dev and packaged builds.

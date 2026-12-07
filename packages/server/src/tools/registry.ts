@@ -86,6 +86,7 @@ import memoryStore from './memory-store'
 import suggestRoutine from './suggest-routine'
 import verifyClaim from './verify-claim'
 import fileRead from './file-read'
+import readUploadedText from './read-uploaded-text'
 import lintFile from './lint-file'
 import fileWrite from './file-write'
 import multiEdit from './multi-edit'
@@ -120,6 +121,7 @@ export const directoryTools: ToolDef[] = [
   suggestRoutine,
   verifyClaim,
   fileRead,
+  readUploadedText,
   lintFile,
   fileWrite,
   multiEdit,

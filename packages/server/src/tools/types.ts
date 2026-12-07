@@ -45,6 +45,8 @@ export interface ToolContext {
   cwd?: string
   /** 会话 id（agent 注入） */
   sessionId?: string
+  /** Preview versions bound to this agent run; never expand access. */
+  expectedAttachmentVersions?: Record<string, string>
   /** 权限级别 */
   permissionLevel?: 'workspace-only' | 'sandbox' | 'full'
   /** 产物上报回调：命令产生/修改的文件（由 agent 持久化到 artifacts 表） */

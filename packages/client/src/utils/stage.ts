@@ -103,7 +103,7 @@ const TOOL_STAGE: Record<string, AgentStage> = {
 
 /** 前缀兜底（工具演进/自定义工具时仍归到合理阶段） */
 function stageByPrefix(n: string): AgentStage | null {
-  if (n.startsWith('file_read') || n.startsWith('file_exists') || n.startsWith('memory_')) return 'reading'
+  if (n.startsWith('read_uploaded_text') || n.startsWith('file_read') || n.startsWith('file_exists') || n.startsWith('memory_')) return 'reading'
   if (n.startsWith('file_write') || n.startsWith('file_edit') || n.startsWith('file_delete')) return 'editing'
   if (n.startsWith('file_search') || n.startsWith('glob') || n.startsWith('grep') || n.startsWith('web_')) return 'searching'
   if (n.startsWith('lint') || n.startsWith('test') || n.startsWith('validate')) return 'verifying'

@@ -124,3 +124,13 @@ it('blocks only the conversation and account with an upload in flight', async ()
   upload.resolve(Response.json({ files: [] })); await request
   scope.stop()
 })
+
+it('calls rejection cleanup only for uploads refused before attaching', async () => {
+  const files = ref<Attachment[]>([]), scope = effectScope(), cleanup = vi.fn(), add = vi.fn()
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ files: [{ id: 'new', name: 'long.md', type: 'text/markdown' }] })))
+  const app = scope.run(() => useAttachments({ uploadedFiles: files, sessionId: () => 'one', addAttachments: add, updateAttachment: vi.fn(), fileInputRef: ref(null), t: key => key, onError: vi.fn() }))!
+  expect(await app.uploadFiles([new File(['x'], 'long.md')], { canAttach: () => false, onRejected: cleanup })).toBeNull()
+  expect(add).not.toHaveBeenCalled()
+  expect(cleanup).toHaveBeenCalledWith([expect.objectContaining({ id: 'new' })])
+  scope.stop()
+})

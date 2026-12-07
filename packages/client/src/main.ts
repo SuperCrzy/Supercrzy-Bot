@@ -1,6 +1,11 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import naive from 'naive-ui'
+import { create, NButton, NButtonGroup, NCard, NCheckbox, NCheckboxGroup, NCollapse,
+  NCollapseItem, NConfigProvider, NDatePicker, NDialogProvider, NDivider, NDropdown,
+  NDynamicTags, NEmpty, NForm, NFormItem, NInput, NInputGroup, NInputNumber,
+  NLoadingBarProvider, NMessageProvider, NModal, NNotificationProvider, NPagination,
+  NPopconfirm, NRadio, NRadioGroup, NRate, NSelect, NSlider, NSpace, NSpin,
+  NSwitch, NTabPane, NTable, NTabs, NTag, NTimePicker, NTooltip } from 'naive-ui'
 import App from './App.vue'
 import createRouter from './router'
 import createI18n from './i18n'
@@ -17,7 +22,12 @@ const pinia = createPinia()
 app.use(pinia)
 app.use(router)
 app.use(i18n)
-app.use(naive)
+app.use(create({ components: [NButton, NButtonGroup, NCard, NCheckbox, NCheckboxGroup,
+  NCollapse, NCollapseItem, NConfigProvider, NDatePicker, NDialogProvider, NDivider,
+  NDropdown, NDynamicTags, NEmpty, NForm, NFormItem, NInput, NInputGroup, NInputNumber,
+  NLoadingBarProvider, NMessageProvider, NModal, NNotificationProvider, NPagination,
+  NPopconfirm, NRadio, NRadioGroup, NRate, NSelect, NSlider, NSpace, NSpin, NSwitch,
+  NTabPane, NTable, NTabs, NTag, NTimePicker, NTooltip] }))
 
 // Any 401 from the local backend sends the user back to the login screen.
 installAuthInterceptor(router)

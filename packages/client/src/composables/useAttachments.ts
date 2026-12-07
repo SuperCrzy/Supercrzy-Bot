@@ -58,50 +58,45 @@ export function useAttachments(opts: UseAttachmentsOptions) {
       .catch(() => { /* OCR 失败不影响发送 */ })
   }
 
-  async function handleFileSelect(event: Event) {
-    const input = event.target as HTMLInputElement
-    const rawFiles = input.files
-    if (!rawFiles || rawFiles.length === 0) return
-
+  async function uploadFiles(rawFiles: File[], options?: { canAttach?: (files: Attachment[]) => boolean; mapFile?: (file: Attachment) => Attachment; onRejected?: (files: Attachment[]) => void }): Promise<Attachment[] | null> {
+    if (!rawFiles.length) return null
     pendingUploads++
     uploading.value = true
     const formData = new FormData()
-
-    // 上传归属：后端按 session_id 归档，缺了会导致文件散落在会话之外
     const sid = opts.sessionId(), ownerEpoch = accountEpoch
     const uploadScope = scope(sid, opts.accountId?.() || '')
     pendingByScope.value.set(uploadScope, (pendingByScope.value.get(uploadScope) || 0) + 1)
     if (sid) formData.append('session_id', sid)
-
-    for (let i = 0; i < rawFiles.length; i++) {
-      formData.append('files', rawFiles[i])
-    }
-
+    for (const file of rawFiles) formData.append('files', file)
     try {
       const res = await fetch(uploadUrl, { method: 'POST', body: formData })
-
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
         throw new Error(errMsg(err.code, err.error || opts.t('chat.uploadFailed')))
       }
-
       const data = await res.json()
-      if (ownerEpoch !== accountEpoch) { opts.onError(opts.t('chat.uploadAccountChanged')); return }
-      opts.addAttachments(sid || null, data.files)
-      // 自动 OCR：图片上传后本地识别文字（RapidOCR，免费开源）→ 发消息时注入对话
-      for (const f of data.files as Attachment[]) {
-        if (f.type?.startsWith('image/') && f.url) runOcr(f, sid || null, ownerEpoch)
-      }
+      if (ownerEpoch !== accountEpoch) { opts.onError(opts.t('chat.uploadAccountChanged')); return null }
+      if (!Array.isArray(data.files) || data.files.length !== rawFiles.length) throw new Error(opts.t('chat.uploadFailed'))
+      const files = (data.files as Attachment[]).map(file => options?.mapFile ? options.mapFile(file) : file)
+      if (options?.canAttach && !options.canAttach(files)) { options.onRejected?.(files); return null }
+      opts.addAttachments(sid || null, files)
+      for (const f of files) if (f.type?.startsWith('image/') && f.url) runOcr(f, sid || null, ownerEpoch)
+      return files
     } catch (err: any) {
       opts.onError(opts.t('chat.uploadFailMsg', { msg: err.message }))
+      return null
     } finally {
       pendingUploads--
       const left = (pendingByScope.value.get(uploadScope) || 1) - 1
       if (left) pendingByScope.value.set(uploadScope, left); else pendingByScope.value.delete(uploadScope)
       uploading.value = pendingUploads > 0
-      // Reset input so same file can be re-selected
-      input.value = ''
     }
+  }
+
+  async function handleFileSelect(event: Event) {
+    const input = event.target as HTMLInputElement
+    try { await uploadFiles(Array.from(input.files || [])) }
+    finally { input.value = '' }
   }
 
   function removeFile(index: number) {
@@ -114,5 +109,5 @@ export function useAttachments(opts: UseAttachmentsOptions) {
     window.open(att.url, '_blank', 'noopener,noreferrer')
   }
 
-  return { uploading, uploadingCurrent, handleFileSelect, removeFile, openAttachment }
+  return { uploading, uploadingCurrent, uploadFiles, handleFileSelect, removeFile, openAttachment }
 }

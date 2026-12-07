@@ -107,8 +107,10 @@ export function applyToolResult(msg: ChatMessage, data: any) {
   const targetId = data.tool_call_id || data.toolCallId
   const node = findToolNode(msg, targetId, targetId ? undefined : data.name, true)
   if (!node) return
-  node.tool.result = data.content
+  node.tool.result = node.tool.name === 'read_uploaded_text' && typeof data.displayContent === 'string' ? data.displayContent : data.content
   node.tool.status = terminal
+  const range = data.attachmentRead
+  if (node.tool.name === 'read_uploaded_text' && terminal === 'done' && range && typeof range.id === 'string' && range.id.length > 0 && range.id.length <= 200 && typeof range.version === 'string' && /^[a-f0-9]{64}$/.test(range.version) && Number.isSafeInteger(range.start) && Number.isSafeInteger(range.end) && Number.isSafeInteger(range.total) && range.start >= 0 && range.end >= range.start && range.end <= range.total && range.total <= 5 * 1024 * 1024) node.tool.attachmentRead = { id: range.id, version: range.version, start: range.start, end: range.end, total: range.total }
   // 拒绝/取消/失败收尾：剥离生成期估算的 ±（live 标记还在 = server 真值从未到达），
   // 避免假数字留在历史卡片里（老板红线：沟通工作区的数字不能是错的）
   if (terminal !== 'done' && node.tool.progress?.live) {

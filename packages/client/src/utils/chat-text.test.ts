@@ -128,3 +128,12 @@ describe('createChatText', () => {
     expect(c.formatTime(yesterday)).toMatch(/^昨天 /)
   })
 })
+
+
+it('uses the original long draft as the session title and preserves emoji boundaries', async () => {
+  const { sessionTitleFromDraft } = await import('./chat-text')
+  expect(sessionTitleFromDraft('', '  帮我分析\n这份长资料  ', '[文件]')).toBe('帮我分析 这份长资料')
+  expect(sessionTitleFromDraft('补充要求', '原始长文本', '[文件]')).toBe('补充要求')
+  expect(sessionTitleFromDraft('', '', '[文件]')).toBe('[文件]')
+  expect(sessionTitleFromDraft('', '甲'.repeat(23) + '😀尾', '[文件]')).toBe('甲'.repeat(23) + '😀')
+})

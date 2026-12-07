@@ -3,7 +3,7 @@
     <div class="edit-header">{{ $t('chat.editMessageActive') }} <button type="button" @click="$emit('cancel')">{{ $t('common.cancel') }}</button></div>
     <div v-if="files.length" class="edit-files">
       <span v-for="file in files" :key="file.id" class="edit-file">
-        {{ file.name }} <button type="button" :aria-label="$t('chat.removeEditAttachment', { name: file.name })" @click="$emit('remove', file.id)">×</button>
+        {{ file.name }} <button v-if="file.source === 'auto_text'" type="button" @click="$emit('editOriginal', file.id)">{{ $t('chat.editLongOriginal') }}</button> <button type="button" :aria-label="$t('chat.removeEditAttachment', { name: file.name })" @click="$emit('remove', file.id)">×</button>
       </span>
     </div>
   </div>
@@ -11,7 +11,7 @@
 <script setup lang="ts">
 import type { Attachment } from '@/types'
 defineProps<{ files: Attachment[] }>()
-defineEmits<{ cancel: []; remove: [id: string] }>()
+defineEmits<{ cancel: []; remove: [id: string]; editOriginal: [id: string] }>()
 </script>
 <style scoped>
 .edit-context { padding: 8px 12px; color: var(--text-secondary); font-size: 13px; }

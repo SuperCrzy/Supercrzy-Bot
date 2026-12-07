@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer, type Server } from 'node:http'
+import { createHash } from 'node:crypto'
 import Koa from 'koa'
 import bodyParser from 'koa-bodyparser'
 import type Database from 'better-sqlite3'
@@ -43,8 +44,9 @@ let db: Database.Database
 let baseUrl: string
 let remote: typeof import('./remote-task-bridge')
 let providerRequests: Array<{ messages?: Array<{ role: string; content: unknown; reasoning_content?: string }>; stream?: boolean; temperature?: number }> = []
-let providerMode: 'answer' | 'compare-mixed' | 'billing-429' | 'goal-propose' | 'usage-final' | 'reasoning-final' | 'file-read' | 'goal-continue' | 'bad-args' | 'write-invalid' | 'write-ok' | 'write-read' | 'research' | 'research-fetch' | 'stall' | 'approval' | 'question' | 'disconnect' | 'browser-fixture' = 'answer'
+let providerMode: 'answer' | 'compare-mixed' | 'billing-429' | 'goal-propose' | 'usage-final' | 'reasoning-final' | 'file-read' | 'goal-continue' | 'bad-args' | 'write-invalid' | 'write-ok' | 'write-read' | 'research' | 'research-fetch' | 'stall' | 'approval' | 'question' | 'disconnect' | 'browser-fixture' | 'long-document' = 'answer'
 let browserFixtureUrl = ''
+let longDocumentId = '', longDocumentVersion = ''
 let providerDisconnected = false
 let researchFetchSuccess = false
 const originalEnv = { ...process.env }
@@ -64,6 +66,12 @@ beforeAll(async () => {
     let body = ''
     req.on('data', (chunk) => { body += chunk })
     req.on('end', () => {
+      // Background reflection must not be counted as a later chat turn.
+      if (body.includes('你是任务复盘专家')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ choices: [{ message: { content: '{"taskType":"测试","lesson":"本地测试"}' } }] }))
+        return
+      }
       providerRequests.push(JSON.parse(body))
       if (providerMode === 'compare-mixed') {
         const request = JSON.parse(body)
@@ -86,6 +94,14 @@ beforeAll(async () => {
         return
       }
       res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (providerMode === 'long-document') {
+        const turn = providerRequests.length
+        const name = turn === 1 ? 'tool_search' : 'read_uploaded_text'
+        const args = turn === 1 ? { query: 'read_uploaded_text' } : { id: longDocumentId, offset: (turn - 2) * 8000, ...(turn > 2 ? { version: longDocumentVersion } : {}) }
+        const delta = turn <= 5 ? { reasoning_content: 'Read the next part of the attachment.', tool_calls: [{ index: 0, id: `long-${turn}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } : { content: 'Long document processed.' }
+        res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`)
+        return
+      }
       if (providerMode === 'browser-fixture') {
         const delta = providerRequests.length === 1
           ? { tool_calls: [{ index: 0, id: 'browser-test-1', type: 'function', function: { name: 'browser', arguments: JSON.stringify({ action: 'navigate', url: browserFixtureUrl }) } }] }
@@ -396,12 +412,13 @@ describe('real agent bridge', () => {
       await waitForTaskLog('验证较长文件的持续任务')
     } finally { providerMode = 'answer'; providerRequests = []; db.prepare("DELETE FROM settings WHERE key = 'permissionTier'").run() }
   })
-  it.each(['missing', 'malformed', 'no-messages'])('does not start a new run when the %s checkpoint cannot be resumed', async kind => {
+  it.each(['missing', 'malformed', 'no-messages', 'invalid-versions'])('does not start a new run when the %s checkpoint cannot be resumed', async kind => {
     providerRequests = []; providerMode = 'answer'
     const sessionId = `resume-bad-${kind}`, fixture = join(isolation.root, `resume-bad-${kind}.json`)
     db.prepare('INSERT INTO sessions (id,title,workspace_dir) VALUES (?,?,?)').run(sessionId, 'Resume', isolation.root)
     if (kind === 'malformed') writeFileSync(fixture, '{broken')
     if (kind === 'no-messages') writeFileSync(fixture, JSON.stringify({ id: 'bad', turn: 1 }))
+    if (kind === 'invalid-versions') writeFileSync(fixture, JSON.stringify({ id: 'bad', turn: 1, messages: [{ role: 'user', content: 'Old' }], attachmentVersions: { file: 'invalid' } }))
     const response = await fetch(`${baseUrl}/api/chat/agent`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId, resumeCheckpoint: fixture, messages: [{ role: 'user', content: 'Resume invalid task' }] }), signal: AbortSignal.timeout(10000) })
     const body = await response.text()
     expect(body).toContain('Failed to resume checkpoint')
@@ -412,10 +429,11 @@ describe('real agent bridge', () => {
     providerRequests = []; providerMode = 'stall'
     const sessionId = 'resume-stop-again', fixture = join(isolation.root, 'resume-stop-fixture.json')
     const historicalFile = { name: 'old.txt', path: join(isolation.root, 'old.txt'), mime: 'text/plain', size: 3 }
+    const attachmentVersions = { 'attachment-one': 'a'.repeat(64) }
     db.prepare('INSERT INTO sessions (id,title,workspace_dir) VALUES (?,?,?)').run(sessionId, 'Resume', isolation.root)
-    writeFileSync(fixture, JSON.stringify({ id: 'old', turn: 1, messages: [{ role: 'user', content: 'Earlier task' }], createdFiles: [historicalFile], totalToolCalls: ['file_read'] }))
+    writeFileSync(fixture, JSON.stringify({ id: 'old', turn: 1, messages: [{ role: 'user', content: 'Earlier task' }], createdFiles: [historicalFile], totalToolCalls: ['file_read'], attachmentVersions }))
     try {
-      const response = await fetch(`${baseUrl}/api/chat/agent`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId, resumeCheckpoint: fixture, messages: [{ role: 'user', content: 'Resume then stop fixture' }] }), signal: AbortSignal.timeout(10000) })
+      const response = await fetch(`${baseUrl}/api/chat/agent`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId, resumeCheckpoint: fixture, attachmentVersions: { 'attachment-one': 'b'.repeat(64) }, messages: [{ role: 'user', content: 'Resume then stop fixture' }] }), signal: AbortSignal.timeout(10000) })
       await vi.waitFor(() => expect(providerRequests.length).toBeGreaterThan(0))
       const { requestStop } = await import('./agent')
       requestStop(sessionId)
@@ -425,6 +443,7 @@ describe('real agent bridge', () => {
       const event = JSON.parse(frame![1])
       const saved = JSON.parse(readFileSync(event.checkpointPath, 'utf8'))
       expect(saved.createdFiles).toEqual([historicalFile])
+      expect(saved.attachmentVersions).toEqual(attachmentVersions)
       expect(saved.totalToolCalls).toContain('file_read')
       expect(body).not.toContain('任务完成，共产生 1 个文件')
       expect(body).toMatch(/event: done\ndata: .*"finished":false/)
@@ -979,6 +998,79 @@ describe('real agent bridge', () => {
     } finally { globalThis.fetch = original; providerRequests = []; providerMode = 'answer' }
   }, 15_000)
 
+  it('lets the agent discover and read the end of a long uploaded Markdown file', async () => {
+    const content = '甲'.repeat(24_000) + 'LONG_DOCUMENT_END_8472'
+    const form = new FormData()
+    form.append('files', new Blob([content], { type: 'text/markdown' }), 'long.md')
+    const response = await fetch(`${baseUrl}/api/upload`, { method: 'POST', body: form })
+    expect(response.status).toBe(201)
+    const data = await response.json() as { files: Array<{ id: string; name: string; type: string }> }
+    longDocumentId = data.files[0].id
+    longDocumentVersion = createHash('sha256').update(content).digest('hex')
+    db.prepare('INSERT INTO sessions (id,title) VALUES (?,?)').run('long-document-session', 'Fixture')
+    db.prepare('UPDATE uploads SET session_id = ? WHERE id = ?').run('long-document-session', longDocumentId)
+    const docPath = new URL('../../../client/src/utils/document-context.ts', import.meta.url).pathname
+    const { documentHistoryContext } = await import(/* @vite-ignore */ docPath)
+    const original = globalThis.fetch
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+      if (typeof input === 'string' && input.startsWith('/api/upload/read/')) return original(`${baseUrl}${input}`, init)
+      return original(input, init)
+    }) as typeof fetch
+    providerRequests = []; providerMode = 'long-document'
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(isolation.root)
+    try {
+      const docs = await documentHistoryContext([{ id: 'long-doc', files: data.files }])
+      const context = docs.contexts.get('long-doc')!
+      expect(context.text).toContain('read_uploaded_text')
+      expect(context.text).toContain(longDocumentVersion)
+      expect(context.text).not.toContain('LONG_DOCUMENT_END_8472')
+      const answer = await fetch(`${baseUrl}/api/chat/agent`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'long-document-session', attachmentVersions: docs.attachmentVersions, messages: [{ role: 'user', content: `分析附件${context.text}` }] }), signal: AbortSignal.timeout(15_000) })
+      expect(answer.ok).toBe(true)
+      const answerEvents = await answer.text()
+      expect(answerEvents).toContain('工具返回第')
+      expect(answerEvents).toContain('不代表模型已理解全文')
+      expect(answerEvents).toContain('\"attachmentRead\"')
+      expect(providerRequests.some(request => request.messages?.some(message => message.role === 'tool' && String(message.content).includes('LONG_DOCUMENT_END_8472')))).toBe(true)
+      const stored = db.prepare('SELECT stored_name FROM uploads WHERE id = ?').get(longDocumentId) as { stored_name: string }
+      writeFileSync(join(isolation.root, 'uploads', stored.stored_name), 'CHANGED_AFTER_PREVIEW_987')
+      providerRequests = []
+      const changed = await fetch(`${baseUrl}/api/chat/agent`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'long-document-session', attachmentVersions: docs.attachmentVersions, messages: [{ role: 'user', content: `分析附件${context.text}` }] }), signal: AbortSignal.timeout(15_000) })
+      expect(changed.ok).toBe(true)
+      const changedEvents = await changed.text()
+      expect(changedEvents).toMatch(/event: tool_result\ndata: [^\n]*\"status\":\"error\"/)
+      expect(changedEvents).toContain('附件已变化')
+      expect(providerRequests.some(request => request.messages?.some(message => message.role === 'tool' && String(message.content).includes('attachment_changed')))).toBe(true)
+      expect(JSON.stringify(providerRequests)).not.toContain('CHANGED_AFTER_PREVIEW_987')
+    } finally { cwd.mockRestore(); globalThis.fetch = original; providerRequests = []; providerMode = 'answer'; longDocumentId = ''; longDocumentVersion = '' }
+  }, 20_000)
+
+  it('keeps the checkpoint preview version when resuming after the file changes', async () => {
+    const original = 'original checkpoint attachment', changedText = 'MUTATED_CHECKPOINT_ATTACHMENT_98'
+    const form = new FormData()
+    form.append('files', new Blob([original], { type: 'text/markdown' }), 'resume.md')
+    const upload = await fetch(`${baseUrl}/api/upload`, { method: 'POST', body: form })
+    const data = await upload.json() as { files: Array<{ id: string }> }
+    longDocumentId = data.files[0].id
+    longDocumentVersion = createHash('sha256').update(original).digest('hex')
+    const changedVersion = createHash('sha256').update(changedText).digest('hex')
+    const sessionId = 'resume-version-fixture'
+    db.prepare('INSERT INTO sessions (id,title,workspace_dir) VALUES (?,?,?)').run(sessionId, 'Fixture', isolation.root)
+    db.prepare('UPDATE uploads SET session_id = ? WHERE id = ?').run(sessionId, longDocumentId)
+    const stored = db.prepare('SELECT stored_name FROM uploads WHERE id = ?').get(longDocumentId) as { stored_name: string }
+    writeFileSync(join(isolation.root, 'uploads', stored.stored_name), changedText)
+    const fixture = join(isolation.root, 'resume-version-fixture.json')
+    writeFileSync(fixture, JSON.stringify({ id: 'resume-version', turn: 1, messages: [{ role: 'user', content: 'Read previous attachment' }], attachmentVersions: { [longDocumentId]: longDocumentVersion } }))
+    providerRequests = []; providerMode = 'long-document'
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(isolation.root)
+    try {
+      const response = await fetch(`${baseUrl}/api/chat/agent`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId, resumeCheckpoint: fixture, attachmentVersions: { [longDocumentId]: changedVersion }, messages: [{ role: 'user', content: 'Resume' }] }), signal: AbortSignal.timeout(15_000) })
+      expect(response.ok).toBe(true)
+      await response.text()
+      expect(providerRequests.some(request => request.messages?.some(message => message.role === 'tool' && String(message.content).includes('attachment_changed')))).toBe(true)
+      expect(JSON.stringify(providerRequests)).not.toContain(changedText)
+    } finally { cwd.mockRestore(); providerRequests = []; providerMode = 'answer'; longDocumentId = ''; longDocumentVersion = '' }
+  }, 20_000)
+
   it('honors an explicitly selected skill but does not select one from an attachment', async () => {
     db.prepare("INSERT INTO skills (id,name,description,trigger_keywords,prompt_template,environments) VALUES (?,?,?,?,?,?)")
       .run('test-explicit-skill', 'Fixture Explicit', 'Fixture only', 'secretdoctoken', 'EXPLICIT_SKILL_MARKER', 'python')
@@ -993,6 +1085,11 @@ describe('real agent bridge', () => {
     try {
       const selection = '@技能:Fixture Explicit 请帮我分析'
       expect(await send('explicit-skill', selection, selection)).toContain('EXPLICIT_SKILL_MARKER')
+      const clientUtil = new URL('../../../client/src/utils/long-text-skills.ts', import.meta.url).pathname
+      const { composeLongTextMessage } = await import(/* @vite-ignore */ clientUtil)
+      const convertedUserText = 'x'.repeat(4000) + '\n@技能:Fixture Explicit 请使用该技能'
+      const preserved = composeLongTextMessage('', convertedUserText, '附件是我输入的完整消息，请先读完再处理。')
+      expect(await send('converted-explicit-skill', preserved, preserved)).toContain('EXPLICIT_SKILL_MARKER')
       const welcome = '用户显式指定使用以下技能：Fixture Explicit。请优先使用这些技能完成任务。\n\n请分析'
       expect(await send('welcome-skill', welcome, welcome)).toContain('EXPLICIT_SKILL_MARKER')
       expect(await send('background-skill', selection, selection, { bgResume: { taskId: 'fixture', tail: 'done' } })).toContain('EXPLICIT_SKILL_MARKER')

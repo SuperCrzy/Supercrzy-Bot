@@ -40,7 +40,7 @@ export const DEFERRED_TOOLS = new Set<string>([
   'news_search',
   'read_me',
   // ---- 文件辅助：容易被 file_read/file_write/shell_exec 覆盖 ----
-  'file_exists', 'file_delete', 'lint_file',
+  'file_exists', 'file_delete', 'lint_file', 'read_uploaded_text',
   // ---- 计划辅助：create_plan/task_create/task_update 已常驻，其余按需 ----
   'get_goal', 'task_list',
   // Rare by design: a goal proposal is for large explicit projects only, and the

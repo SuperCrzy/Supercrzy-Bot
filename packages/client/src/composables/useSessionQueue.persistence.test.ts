@@ -75,3 +75,17 @@ it('retains text but refuses silently dropping malformed stored attachments', ()
   expect(queue.value).toEqual([{ id: 'one', text: '保留问题', attachmentError: true }])
   scope.stop()
 })
+
+it('keeps a converted original marked as user text after queue restoration', () => {
+  const storage = new Map<string, string>()
+  vi.stubGlobal('sessionStorage', { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) })
+  const file = { id: 'long', name: 'long-message.md', type: 'text/markdown', size: 3001, url: '/api/upload/files/long.md', source: 'auto_text' as const }
+  const first = effectScope(), queue = first.run(() => useSessionQueue(() => 'a', () => 'user'))!
+  queue.value.push({ id: 'one', text: '附件是原文', attachments: [file] })
+  expect(queue.isDurable()).toBe(true)
+  first.stop()
+  const second = effectScope(), restored = second.run(() => useSessionQueue(() => 'a', () => 'user'))!
+  expect(restored.value[0].attachments).toEqual([file])
+  expect(selectQueueBatch(restored.value)).toHaveLength(1)
+  second.stop()
+})

@@ -139,7 +139,12 @@ export function useAiBrowser(opts: AiBrowserOptions) {
     const previousUrl = browserUrl.value
     const previousElement = browserDom.value?.elements.find((e) => e.i === domFocusIndex.value)
     if (d.url) browserUrl.value = d.url
-    if (d.url && d.url !== previousUrl) domFocusIndex.value = -1
+    if (d.url && d.url !== previousUrl) {
+      domFocusIndex.value = -1
+      // A URL-only update must never leave the previous page visible or clickable.
+      if (!d.screenshot) browserScreenshotBase64.value = ''
+      if (!d.dom || !Array.isArray(d.dom.elements)) browserDom.value = null
+    }
     if (typeof d.screenshot === 'string' && d.screenshot) browserScreenshotBase64.value = d.screenshot
     if (d.dom && Array.isArray(d.dom.elements)) {
       browserDom.value = d.dom as BrowserDomView
@@ -319,7 +324,7 @@ export function useAiBrowser(opts: AiBrowserOptions) {
       if (r.ok) {
         const d = await r.json()
         if (generation !== sessionGeneration) return
-        applyFrame(d)
+        applyFrame(d.error ? d : { ...d, url: d.url || url })
         if (d.error) {
           // 后端把导航失败的原因带回来了 —— 旧实现是静默吞掉，用户只能看到白屏，
           // 连"是不是网址写错了"都判断不了（2026-09-23 修）。

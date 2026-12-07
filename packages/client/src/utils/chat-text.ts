@@ -10,6 +10,12 @@
  * `visibleMessages`（computed），把组件级的响应式源塞进模块级变量是最常见的"抽出来就坏"来源。
  */
 
+/** Prefer the original composer text for automatic long-message attachments. */
+export function sessionTitleFromDraft(text: string, original: string, fallback: string): string {
+  const source = text.trim() || original.trim() || fallback
+  return Array.from(source.replace(/\s+/g, ' ').trim()).slice(0, 24).join('')
+}
+
 export interface ActorMeta { label: string; icon: string; color: string; bg: string }
 
 /**

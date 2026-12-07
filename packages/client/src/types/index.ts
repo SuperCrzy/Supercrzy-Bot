@@ -21,6 +21,8 @@ export interface Attachment {
   size: number
   url: string
   thumbnailUrl?: string
+  /** Original user input saved as a Markdown attachment by the composer. */
+  source?: 'auto_text'
   /** 图片 OCR 识别出的文字（RapidOCR 本地识别，发消息时注入对话） */
   ocrTexts?: string[]
 }
@@ -176,6 +178,8 @@ export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error'
 export interface ChatMessage {
   id: string
   branchRevision?: string
+  /** Original text attachment IDs included in this request, not a comprehension claim. */
+  inlineUserTextIds?: string[]
   role: 'user' | 'assistant' | 'system'
   /** 2026-08-29 超级协作平台：发言人标识（执行AI/质检AI/议院/模型名），undefined=单AI */
   actor?: string
@@ -408,6 +412,8 @@ export interface ToolProgress {
 }
 
 export interface ToolCallEvent {
+  /** Returned text interval in UTF-16 units. */
+  attachmentRead?: { id: string; version: string; start: number; end: number; total: number }
   id: string
   name: string
   arguments: string

@@ -67,6 +67,8 @@ export interface ToolExecCtx {
   cwd?: string
   /** 会话 ID（create_plan 落库任务归属；模型可能不传 args.session_id，由 agent 注入兜底） */
   sessionId?: string
+  /** Preview versions bound to this agent run. */
+  expectedAttachmentVersions?: Record<string, string>
   /** 默认权限档位：workspace-only / sandbox / full（决定沙箱放行范围） */
   permissionLevel?: 'workspace-only' | 'sandbox' | 'full'
   /** 产物上报回调：shell 命令产生/修改的文件（由 agent 持久化到 artifacts 表） */
